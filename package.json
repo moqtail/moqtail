@@ -26,7 +26,7 @@
     "@fontsource-variable/source-sans-3": "^5.3.1",
     "commitizen": "^4.3.2",
     "cz-conventional-changelog": "^3.3.0",
-    "glob": "^14.0.4",
+    "glob": "^14.0.6",
     "husky": "^9.1.7",
     "lint-staged": "^17.6.0",
     "mermaid": "^12.3.0",

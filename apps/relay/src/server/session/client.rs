@@ -45,6 +45,7 @@ use switch_context::SwitchContext;
 
 use std::{
   collections::{BTreeMap, HashMap, HashSet, VecDeque},
+  ops::{Deref, DerefMut},
   sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -100,7 +101,51 @@ impl TokenBucket {
 /// Should be a power of 2 for optimal modulo performance.
 pub const SEND_STREAM_PARTITION_COUNT: usize = 16;
 
-pub type SendStreamMap = HashMap<SendStreamKey, Arc<Mutex<TransportSendStream>>>;
+/// One send stream and what it has carried so far.
+///
+/// The byte count lives with the stream rather than in a map keyed by it. A
+/// reset reads it under the same lock the writer takes, so the count it sees is
+/// the count that was written, and a writer that only returns after the reset
+/// has nothing left to add it to. A map keeps an entry for a key that is gone;
+/// this cannot.
+#[derive(Debug)]
+pub struct SendStream {
+  inner: TransportSendStream,
+  /// Serialized bytes handed to the transport, so a later reset can say what
+  /// it wasted. QUIC framing is not counted.
+  sent_bytes: u64,
+}
+
+impl SendStream {
+  /// Takes a freshly opened stream, which has carried nothing yet.
+  fn new(inner: TransportSendStream) -> Self {
+    Self {
+      inner,
+      sent_bytes: 0,
+    }
+  }
+
+  /// The bytes written on this stream so far: what a reset of it wastes.
+  pub fn sent_bytes(&self) -> u64 {
+    self.sent_bytes
+  }
+}
+
+impl Deref for SendStream {
+  type Target = TransportSendStream;
+
+  fn deref(&self) -> &Self::Target {
+    &self.inner
+  }
+}
+
+impl DerefMut for SendStream {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.inner
+  }
+}
+
+pub type SendStreamMap = HashMap<SendStreamKey, Arc<Mutex<SendStream>>>;
 pub type SendStreamLock = Arc<RwLock<SendStreamMap>>;
 pub type SendStreamList = Vec<SendStreamLock>;
 
@@ -160,12 +205,6 @@ pub(crate) struct MOQTClient {
   /// Sender-side track switching: the negotiation, switching sets, ABR
   /// controller channel and decision cache, behind one handle.
   pub ssts: Arc<ssts::SstsState>,
-
-  /// Bytes written to each live send stream, keyed like the send-stream map. A
-  /// reset turns them into bandwidth spent on data the subscriber will never
-  /// use; the finish paths clear the entry, because a completed delivery wasted
-  /// nothing.
-  sent_bytes: Arc<RwLock<HashMap<SendStreamKey, u64>>>,
 
   /// The settings this relay started with, handed in the way `Track` and
   /// `Subscription` take theirs, rather than reached for through the global.
@@ -253,7 +292,6 @@ impl MOQTClient {
       switch_context: SwitchContext::new(),
       rate_limiter,
       ssts,
-      sent_bytes: Arc::new(RwLock::new(HashMap::new())),
       peer_hop_id,
       peer_relay_cost,
       cluster_adverts: Arc::new(Mutex::new(HashMap::new())),
@@ -479,10 +517,7 @@ impl MOQTClient {
     self.send_streams[partition_index].clone()
   }
 
-  pub async fn get_stream(
-    &self,
-    stream_key: &SendStreamKey,
-  ) -> Option<Arc<Mutex<TransportSendStream>>> {
+  pub async fn get_stream(&self, stream_key: &SendStreamKey) -> Option<Arc<Mutex<SendStream>>> {
     let send_stream_map = self.get_stream_map(stream_key);
     let send_streams = send_stream_map.read().await;
     let send_stream = send_streams.get(stream_key);
@@ -494,7 +529,7 @@ impl MOQTClient {
     stream_key: &SendStreamKey,
     header_payload: Bytes,
     priority: i32, // Priority for the stream
-  ) -> Result<Arc<Mutex<TransportSendStream>>> {
+  ) -> Result<Arc<Mutex<SendStream>>> {
     let (send_stream, newly_created) = {
       let send_stream_map = self.get_stream_map(stream_key);
       let mut send_streams = send_stream_map.write().await;
@@ -507,7 +542,7 @@ impl MOQTClient {
             .map_err(|e| anyhow::anyhow!("Failed to open send stream: {:?}", e))?;
 
           send_stream.set_priority(priority);
-          let s = Arc::new(Mutex::new(send_stream));
+          let s = Arc::new(Mutex::new(SendStream::new(send_stream)));
           entry.insert(s.clone());
           debug!(
             "open_stream | added send_stream to send streams ({}) connection_id: {}",
@@ -617,7 +652,6 @@ impl MOQTClient {
         // stream: release the switching-set slot either way, or a re-send mark
         // (and the set's depth) survives for the rest of the session and vetoes
         // every later upshift.
-        self.take_sent_bytes(stream_key).await;
         self.ssts.on_stream_closed(&stream_key.stream_id).await;
         return match finish_result {
           Ok(()) => {
@@ -647,7 +681,6 @@ impl MOQTClient {
 
       tokio::select! {
         finish_result = stream.finish() => {
-            self.take_sent_bytes(stream_key).await;
             self.ssts.on_stream_closed(&stream_key.stream_id).await;
             if finish_result.is_ok() {
               self.record_stream_end(quic_stream_id, true, StreamEnd::Fin);
@@ -666,7 +699,7 @@ impl MOQTClient {
             // The stream was discarded because it did not finish in time,
             // which is what this code is for: the peer must be able to tell a
             // late delivery apart from a cancelled or failed one.
-            let wasted = self.take_sent_bytes(stream_key).await;
+            let wasted = stream.sent_bytes();
             let code = StreamResetCode::DeliveryTimeout.to_u64();
             if stream.reset(code).is_ok() {
               self.record_stream_end(quic_stream_id, true, StreamEnd::Reset(code));
@@ -707,10 +740,7 @@ impl MOQTClient {
   /// slot. Private because leaving the slot held is only correct for
   /// `close_stream`, which keeps the stream counted until it has actually
   /// finished; everything else goes through `release_stream`.
-  async fn take_stream(
-    &self,
-    stream_key: &SendStreamKey,
-  ) -> Option<Arc<Mutex<TransportSendStream>>> {
+  async fn take_stream(&self, stream_key: &SendStreamKey) -> Option<Arc<Mutex<SendStream>>> {
     let send_stream_map = self.get_stream_map(stream_key);
     let mut send_streams = send_stream_map.write().await;
     send_streams.remove(stream_key)
@@ -722,13 +752,9 @@ impl MOQTClient {
   ///
   /// The slot is released only when a stream was actually in the map, so a
   /// second removal cannot borrow the count of another stream of the same set.
-  pub async fn release_stream(
-    &self,
-    stream_key: &SendStreamKey,
-  ) -> Option<Arc<Mutex<TransportSendStream>>> {
+  pub async fn release_stream(&self, stream_key: &SendStreamKey) -> Option<Arc<Mutex<SendStream>>> {
     let removed = self.take_stream(stream_key).await;
     if removed.is_some() {
-      self.take_sent_bytes(stream_key).await;
       self.ssts.on_stream_closed(&stream_key.stream_id).await;
     }
     removed
@@ -737,13 +763,12 @@ impl MOQTClient {
   /// Reset a data stream with an application error code (QUIC RESET_STREAM) and
   /// drop it from the send-stream map, releasing its switching-set stream slot.
   pub async fn reset_stream(&self, stream_key: &SendStreamKey, code: u64) {
-    // Read the ledger before releasing: the reset is the moment everything
-    // already written on this stream becomes data the subscriber will never
-    // use. `release_stream` clears the entry, so this is the last chance to
-    // see it.
-    let wasted = self.peek_sent_bytes(stream_key).await;
     if let Some(stream) = self.release_stream(stream_key).await {
       let mut stream = stream.lock().await;
+      // The reset is the moment everything already written on this stream
+      // becomes data the subscriber will never use. The writer adds to the
+      // count under this same lock, so it is complete here.
+      let wasted = stream.sent_bytes();
       match stream.reset(code) {
         Ok(()) => {
           self.record_stream_end(stream.id(), true, StreamEnd::Reset(code));
@@ -754,33 +779,15 @@ impl MOQTClient {
     }
   }
 
-  /// The bytes written to a live stream so far: what a reset of that stream
-  /// turns into waste.
-  async fn peek_sent_bytes(&self, stream_key: &SendStreamKey) -> u64 {
-    self
-      .sent_bytes
-      .read()
-      .await
-      .get(stream_key)
-      .copied()
-      .unwrap_or(0)
-  }
-
-  /// Read the ledger and drop the entry: for the paths where the stream is
-  /// gone and the number is either reported or no longer interesting.
-  async fn take_sent_bytes(&self, stream_key: &SendStreamKey) -> u64 {
-    self
-      .sent_bytes
-      .write()
-      .await
-      .remove(stream_key)
-      .unwrap_or(0)
-  }
-
   /// One line per reset, in the shape the testbed sums: the bytes already sent
   /// on a stream that was cancelled mid-delivery are bandwidth spent on data
   /// the subscriber will never use.
   fn log_reset_waste(&self, stream_key: &SendStreamKey, reason: &'static str, wasted: u64) {
+    // Only a switching set discards mid-delivery, so only a connection running
+    // SSTS has anything to report here.
+    if !self.ssts_enabled() {
+      return;
+    }
     tracing::info!(
       connection_id = %self.connection_id,
       relay_track_id = stream_key.stream_id.relay_track_id,
@@ -806,7 +813,7 @@ impl MOQTClient {
     stream_key: &SendStreamKey,
     object_id: u64,
     mut chunks: Vec<Bytes>,
-    the_stream: Option<Arc<Mutex<TransportSendStream>>>,
+    the_stream: Option<Arc<Mutex<SendStream>>>,
   ) -> Result<(), anyhow::Error> {
     trace!(
       "write_stream_object | Writing object to stream ({} - {}) connection_id: {}",
@@ -835,43 +842,47 @@ impl MOQTClient {
 
     if let Some(s) = send_stream {
       let written: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
-      // A decision can cancel this delivery between objects: a supersede
-      // resets the stream and takes it out of the map while this loop still
-      // holds the Arc it opened with. The next object belongs to a tier that
-      // no longer exists, so it is dropped here rather than written into the
-      // just-cancelled stream.
-      if !self.stream_live(stream_key).await {
-        trace!(
-          "write_stream_object | Stream {} was cancelled mid-delivery; dropping object {}",
-          stream_key, object_id
-        );
-        return Ok(());
-      }
+      // Everything below is here for a switching set, which is the only thing
+      // that can cancel a delivery between objects. A relay running no SSTS
+      // writes the object and pays for none of it.
+      let ssts = self.ssts_enabled();
+      if ssts {
+        // A decision can cancel this delivery between objects: a supersede
+        // resets the stream and takes it out of the map while this loop still
+        // holds the Arc it opened with. The next object belongs to a tier that
+        // no longer exists, so it is dropped here rather than written into the
+        // just-cancelled stream.
+        if !self.stream_live(stream_key).await {
+          trace!(
+            "write_stream_object | Stream {} was cancelled mid-delivery; dropping object {}",
+            stream_key, object_id
+          );
+          return Ok(());
+        }
 
-      // The mid-group sample's clock: one reading per Object the delivery
-      // starts, fired before awaiting the write so a sample is never held up
-      // by the very backpressure it exists to measure. Best effort: a
-      // controller busy enough to miss a sample takes the next one an Object
-      // later. Draining tails and re-sent replays name their group; the
-      // controller filters them against the newest one.
-      if let Some(group_id) = stream_key.stream_id.group_id {
-        let _ = self.ssts.abr_tx.try_send(ssts::AbrMessage::ObjectSent {
-          group_id,
-          relay_track_id: stream_key.stream_id.relay_track_id,
-        });
+        // The mid-group sample's clock: one reading per Object the delivery
+        // starts, fired before awaiting the write so a sample is never held up
+        // by the very backpressure it exists to measure. Best effort: a
+        // controller busy enough to miss a sample takes the next one an Object
+        // later. Draining tails and re-sent replays name their group; the
+        // controller filters them against the newest one.
+        if let Some(group_id) = stream_key.stream_id.group_id {
+          let _ = self.ssts.abr_tx.try_send(ssts::AbrMessage::ObjectSent {
+            group_id,
+            relay_track_id: stream_key.stream_id.relay_track_id,
+          });
+        }
       }
       let mut stream = s.lock().await;
       match stream.write_all_chunks(&mut chunks).await {
         Ok(..) => {
-          // Count what the stream carried, so a later reset can say what it
-          // wasted. These are the serialized bytes handed to the transport;
-          // QUIC framing is not counted.
-          *self
-            .sent_bytes
-            .write()
-            .await
-            .entry(stream_key.clone())
-            .or_default() += written;
+          if ssts {
+            // Count what the stream carried, so a later reset can say what it
+            // wasted. These are the serialized bytes handed to the transport;
+            // QUIC framing is not counted. The writer holds the stream lock, so
+            // a reset cannot read the count between the write and this line.
+            stream.sent_bytes += written;
+          }
         }
         Err(e) => {
           if let TransportWriteError::Stopped(code) = &e {

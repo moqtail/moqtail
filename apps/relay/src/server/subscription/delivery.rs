@@ -577,6 +577,23 @@ impl Subscription {
       .await;
   }
 
+  /// Whether a stream of this Group is already open on this track and has not
+  /// forwarded an Object of it yet.
+  ///
+  /// A subscriber that joined the Group before the decision did owns such a
+  /// stream, and it opened ahead of the re-send mark. The head replay still
+  /// belongs to it, so the mark has to stay until that replay runs.
+  pub async fn head_replay_pending(&self, stream_id: &StreamId) -> bool {
+    if self.last_object_sent_on(stream_id).await.is_some() {
+      return false;
+    }
+    self
+      .subscriber
+      .get_stream(&self.new_send_stream_key(stream_id))
+      .await
+      .is_some()
+  }
+
   /// Whether a supersede can replace this Group on this subscription's track
   /// from its cached beginning: the cache must hold the Subgroup's first
   /// Object, and the old stream must still be short of the cached tail. A
@@ -718,6 +735,15 @@ impl Subscription {
     let Ok((replay_stream_id, send_stream)) = self.handle_header(header_info).await else {
       return 0;
     };
+    // The replay lands on whatever stream is open for this subgroup, and that
+    // stream may have opened before the group was marked - a subscriber that
+    // joined the group ahead of the decision. Saying that it carries the
+    // re-send makes its close end the mark, which is otherwise nobody's job.
+    self
+      .subscriber
+      .ssts
+      .mark_stream_resent(&replay_stream_id)
+      .await;
     // The new stream's own bookkeeping, not the overtaken one's: the replay
     // starts at no previous object.
     self

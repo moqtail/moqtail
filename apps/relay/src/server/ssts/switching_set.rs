@@ -286,6 +286,28 @@ impl SwitchingSetManager {
     self.resent_groups.insert((set_id, group_id), deadline_ms);
   }
 
+  /// Note that a stream which opened before the mark is carrying the re-send
+  /// after all.
+  ///
+  /// The head replay puts a re-sent subgroup's beginning on the wire, and it
+  /// lands on whatever stream is open for that subgroup — which, when the
+  /// subscriber joined the group before the decision did, is a stream that
+  /// opened ahead of the mark and therefore closed as an ordinary delivery.
+  /// Claiming it here is what ends the mark: the last re-send stream's close.
+  pub fn mark_stream_resent(&mut self, stream_id: &StreamId) {
+    if let Some(live) = self.open_streams.get_mut(stream_id) {
+      live.resent = true;
+    }
+  }
+
+  /// Drop a group's re-send mark when nothing is going to claim it: no stream
+  /// opened for it as a re-send, and no replay put one on the wire. Left in
+  /// place, it would mute the group's samples and shorten its discard deadline
+  /// until the set went away.
+  pub fn clear_group_resent(&mut self, set_id: u64, group_id: u64) {
+    self.resent_groups.remove(&(set_id, group_id));
+  }
+
   /// Whether this group's delivery was overtaken, so the streams opened for it
   /// now re-send media rather than deliver new media.
   pub fn is_resent_group(&self, set_id: u64, group_id: u64) -> bool {
@@ -1317,6 +1339,55 @@ mod tests {
     assert!(
       !manager.is_resent_group(3, 5),
       "the finished re-send leaves no mark"
+    );
+  }
+
+  /// A stream that opened before the mark can still end it. A subscriber that
+  /// joined the group ahead of the decision owns the stream the head replay
+  /// lands on, so that stream is claimed for the re-send and its close - not the
+  /// set's removal - is what drops the mark.
+  #[test]
+  fn a_stream_opened_before_the_mark_ends_it_once_claimed() {
+    let mut manager = SwitchingSetManager::new();
+    let track = make_track("ns", "t");
+    assign(&mut manager, &track, 42, 7, 100);
+
+    let joined = StreamId::new_subgroup(42, 3, Some(0));
+    manager.note_stream_opened(&joined, 1000);
+    manager.mark_group_resent(7, 3, Some(400));
+    assert!(
+      !manager.stream_table(1100)[0].resent,
+      "the join happened before the decision, so the stream opened unmarked"
+    );
+
+    manager.mark_stream_resent(&joined);
+    assert!(manager.stream_table(1100)[0].resent);
+
+    manager.note_stream_closed(&joined);
+    assert!(
+      !manager.is_resent_group(7, 3),
+      "the claimed stream's close ends the re-send"
+    );
+  }
+
+  /// A mark no stream claims is dropped by the repair that ordered it. Left
+  /// behind, it would mute the group's samples and keep its discard deadline
+  /// until the whole set went away.
+  #[test]
+  fn a_resent_mark_nothing_claims_is_dropped() {
+    let mut manager = SwitchingSetManager::new();
+    let track = make_track("ns", "t");
+    assign(&mut manager, &track, 42, 7, 100);
+
+    manager.mark_group_resent(7, 3, Some(400));
+    manager.mark_group_resent(7, 4, Some(400));
+    manager.clear_group_resent(7, 3);
+
+    assert!(!manager.is_resent_group(7, 3), "the unclaimed mark is gone");
+    assert_eq!(manager.resent_deadline_ms(7, 3), None);
+    assert!(
+      manager.is_resent_group(7, 4),
+      "the neighbouring group's re-send is still running"
     );
   }
 

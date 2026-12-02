@@ -451,6 +451,7 @@ async fn supersede_overtaken(
     // The replay writes Objects on the wire; keep it off the decision loop,
     // which must keep sampling the path while the repair drains.
     let target_subscription = Arc::clone(&target_subscription);
+    let client = Arc::clone(client);
     let subgroup_id = stream_id.subgroup_id;
     let client_id = client.connection_id;
     tokio::spawn(async move {
@@ -469,6 +470,21 @@ async fn supersede_overtaken(
           objects = replayed,
           "SSTS: repaired an overtaken group from the cache"
         );
+        return;
+      }
+      // Nothing was replayed: the cache lost the head between planning and the
+      // replay, the subscription finished, the group was already sent, or a
+      // stream opened the replacement first. Only that last one still needs the
+      // mark, because it is what makes that stream replay its head; in the other
+      // cases no stream will ever claim it, and it would outlive the group.
+      let stream_id = StreamId::new_subgroup(track_id, group_id, subgroup_id);
+      if !target_subscription
+        .read()
+        .await
+        .head_replay_pending(&stream_id)
+        .await
+      {
+        client.ssts.clear_group_resent(set_id, group_id).await;
       }
     });
   }

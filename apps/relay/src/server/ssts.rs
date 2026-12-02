@@ -333,6 +333,25 @@ impl SstsState {
     }
   }
 
+  /// Claim an already-open stream for the re-send, so its close ends the group's
+  /// mark like the close of any other re-send stream.
+  pub(crate) async fn mark_stream_resent(&self, stream_id: &StreamId) {
+    self
+      .switching_sets
+      .write()
+      .await
+      .mark_stream_resent(stream_id);
+  }
+
+  /// Drop a re-send mark that no stream will claim.
+  pub(crate) async fn clear_group_resent(&self, set_id: u64, group_id: u64) {
+    self
+      .switching_sets
+      .write()
+      .await
+      .clear_group_resent(set_id, group_id);
+  }
+
   /// The full track name carrying this relay track, when it is in a switching
   /// set. Used to find the subscription that will own a replacement stream.
   pub(crate) async fn full_track_name_of_relay_track(

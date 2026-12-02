@@ -81,7 +81,9 @@ impl fmt::Display for SwitchingSetError {
 }
 
 /// The backpressure family — the `backpressure` module in this tree — keeps one ladder
-/// per connection and cannot yet reason about several sets. Algorithm 0 and the
+/// per connection. The draft scopes the algorithm to one switching set per
+/// connection, so a second set assigned to it is rejected rather than merged;
+/// this is the rule, not a stand-in for multi-set support. Algorithm 0 and the
 /// other controllers keep the draft's multi-set support.
 fn is_single_set_algorithm(algorithm_id: u64) -> bool {
   algorithm_id == BACKPRESSURE_ALGORITHM_ID
@@ -301,8 +303,8 @@ impl SwitchingSetManager {
       .flatten()
   }
 
-  /// The live streams carrying one group of one set on a member other than
-  /// `keep`, which is what an overtaken delivery is made of.
+  /// The live streams of one set carrying a member above `keep`: what a
+  /// downshift overtook.
   pub fn streams_above(&self, set_id: u64, keep_track: u64) -> Vec<(u64, StreamId)> {
     let ladder = match self.sets.get(&set_id) {
       Some(set) => set,

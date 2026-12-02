@@ -119,8 +119,9 @@ pub enum MessageParameter {
     /// inventing a field here for every algorithm would put that knowledge
     /// in the transport. An empty list means the sender offered nothing.
     ///
-    /// The draft backpressure algorithm fixes this order as
-    /// `[rho_pct, U_min, U_max]`, immediately after `subscriber_buffer_ms`.
+    /// The layout each algorithm fixes for these varints is documented beside
+    /// that algorithm; for the backpressure controller, see
+    /// `moqtail-ssts/src/algorithms/backpressure/README.md`.
     algorithm_params: Vec<u64>,
   },
   /// Cluster extension: the Hop IDs an advertisement passed through, original
@@ -1306,9 +1307,6 @@ mod tests {
     }
   }
 
-  /// Build a parameter's KeyValuePair straight from bytes, so a test can put a
-  /// field sequence on the wire that this crate's own serializer would never
-  /// produce.
   /// Algorithm 0's serialization is fixed by the draft, so the relay must not
   /// extend it even when a caller asks for the extension: a private field
   /// wearing the standards-assigned id would be read as THROUGHPUT WEIGHT or
@@ -1399,6 +1397,9 @@ mod tests {
     assert_eq!(set_rank, 0);
   }
 
+  /// Build a parameter's KeyValuePair straight from bytes, so a test can put a
+  /// field sequence on the wire that this crate's own serializer would never
+  /// produce.
   fn assignment_payload(fields: &[u64]) -> KeyValuePair {
     let mut payload = BytesMut::new();
     for field in fields {

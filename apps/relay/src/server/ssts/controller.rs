@@ -318,12 +318,9 @@ async fn decide(
 /// the older groups keep being delivered on the member they were already
 /// carrying — no flip, no reset, no re-send mark.
 ///
-/// When the request stages the re-send by age — which only means anything for
-/// the reach that takes more than one group — the newest of the overtaken
-/// groups keeps the member the decision selected and every older one is
-/// re-sent one rung below it: the older a group is, the earlier it started,
-/// and the less of its delivery window the re-send has to finish inside. One
-/// rung below the ladder's bottom is the bottom itself.
+/// Every group the request reaches is replayed on the same member the decision
+/// selected, the newest one included: the request does not stage re-sends by
+/// age, and the only reach it carries is the newest-only flag above.
 ///
 /// The relay's own abandoned streams are deliberately not fed to the timeout
 /// evidence. They are the algorithm's doing, not the transport's, and reporting

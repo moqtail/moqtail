@@ -70,7 +70,17 @@ export type DataObjectEvent = DataEventBase & {
    * applies, else wall-clock µs since the Unix epoch (LOC 2.3.1.1).
    */
   locTimestamp?: bigint
+  /**
+   * Set on an incoming object whose bytes came in more than one read: when the read with its first
+   * bytes came, as `performance.now()` in ms, and how many of its bytes came in later reads. Those
+   * bytes over the time to `at` are how fast the link delivered the object, without the idle time
+   * between objects.
+   */
+  spread?: ObjectSpread
 }
+
+/** @public See `spread` on {@link DataObjectEvent}. */
+export type ObjectSpread = { firstReadAt: number; laterBytes: number }
 
 /** @public A data stream ended: `fin` when it closed cleanly, `reset` when either side reset it. */
 export type DataStreamEndEvent = DataEventBase & {
@@ -131,7 +141,7 @@ export class DataStreamReporter {
   }
 
   /** `header` is the stream's own: a subgroup object takes its group and subgroup from it. */
-  object(header: Header, object: SubgroupObject | FetchObject): void {
+  object(header: Header, object: SubgroupObject | FetchObject, spread?: ObjectSpread): void {
     if (!this.#events) return
     let event: DataObjectEvent
     if (object instanceof FetchObject) {
@@ -157,6 +167,7 @@ export class DataStreamReporter {
     }
     const locTimestamp = locTimestampOf(object.properties)
     if (locTimestamp !== undefined) event.locTimestamp = locTimestamp
+    if (spread) event.spread = spread
     this.#emit(event)
   }
 

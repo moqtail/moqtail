@@ -478,12 +478,17 @@ async fn supersede_overtaken(
       // mark, because it is what makes that stream replay its head; in the other
       // cases no stream will ever claim it, and it would outlive the group.
       let stream_id = StreamId::new_subgroup(track_id, group_id, subgroup_id);
-      if !target_subscription
+      if target_subscription
         .read()
         .await
         .head_replay_pending(&stream_id)
         .await
       {
+        // A stream opened ahead of the mark still owes the group its head
+        // replay, so the mark stays - deferred to that stream, and ended by it
+        // if it closes before replaying.
+        client.ssts.defer_resent_mark(set_id, group_id).await;
+      } else {
         client.ssts.clear_group_resent(set_id, group_id).await;
       }
     });

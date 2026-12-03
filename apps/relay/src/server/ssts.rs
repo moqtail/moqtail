@@ -343,6 +343,17 @@ impl SstsState {
       .mark_stream_resent(stream_id);
   }
 
+  /// Record that a group's mark is waiting on a stream that opened ahead of it:
+  /// that stream's head replay is still owed, and if it closes first the mark
+  /// goes with it.
+  pub(crate) async fn defer_resent_mark(&self, set_id: u64, group_id: u64) {
+    self
+      .switching_sets
+      .write()
+      .await
+      .defer_mark_to_live_stream(set_id, group_id);
+  }
+
   /// Drop a re-send mark that no stream will claim.
   pub(crate) async fn clear_group_resent(&self, set_id: u64, group_id: u64) {
     self

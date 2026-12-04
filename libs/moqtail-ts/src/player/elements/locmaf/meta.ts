@@ -18,8 +18,8 @@ import type { Identifiers, SourceElementDefinition } from '@/player/element/defi
 import { MEDIA_SOURCE } from '@/player/element/interfaces'
 import { cmafCapabilities } from '@/player/elements/cmaf/track'
 
-/** The LOCMAF packaging version this element decodes (draft-einarsson-moq-locmaf-01 §5). */
-const LOCMAF_VERSION = '0.3'
+/** The LOCMAF packaging version this element decodes (draft-einarsson-moq-locmaf-02 §5). */
+const LOCMAF_VERSION = '0.4'
 
 /**
  * The LOCMAF source without its `init`, which the built-in loads on first use. Its lower
@@ -36,12 +36,12 @@ export const LOCMAF_META = {
 
 /**
  * Accepts an unencrypted LOCMAF `video` or `audio` track of a version it decodes: a receiver
- * must not subscribe to another (§5). Encryption is out of scope, as for CMAF.
+ * must not subscribe to another, or to one without a `version` key (§5). Encryption is out of scope, as for CMAF.
  */
 export function probeLocmaf(identifiers: Identifiers): boolean {
   const { packaging, role } = identifiers
   if (packaging !== 'locmaf' || (role !== 'video' && role !== 'audio')) return false
-  if (identifiers['locmafVersion'] !== LOCMAF_VERSION) return false
+  if (identifiers.packagingMetadata?.['version'] !== LOCMAF_VERSION) return false
 
   return identifiers['encryptionScheme'] === undefined && identifiers['contentProtectionRefIDs'] === undefined
 }
@@ -49,14 +49,16 @@ export function probeLocmaf(identifiers: Identifiers): boolean {
 if (import.meta.vitest) {
   const { test, expect } = import.meta.vitest
 
-  test('probeLocmaf: unencrypted LOCMAF 0.3 video or audio', () => {
-    const video = { packaging: 'locmaf', locmafVersion: '0.3', role: 'video', codec: 'avc1.64001f' }
+  test('probeLocmaf: unencrypted LOCMAF 0.4 video or audio', () => {
+    const packagingMetadata = { version: '0.4' }
+    const video = { packaging: 'locmaf', packagingMetadata, role: 'video', codec: 'avc1.64001f' }
     expect([probeLocmaf(video), probeLocmaf({ ...video, role: 'audio', codec: 'mp4a.40.2' })]).toEqual([true, true])
 
     for (const other of [
       { ...video, packaging: 'cmaf' },
-      { ...video, locmafVersion: '0.2' },
-      { ...video, locmafVersion: undefined },
+      { ...video, packagingMetadata: { version: '0.3' } },
+      { ...video, packagingMetadata: {} },
+      { ...video, packagingMetadata: undefined },
       { ...video, role: 'subtitle' },
       { ...video, contentProtectionRefIDs: ['drm'] },
     ]) {

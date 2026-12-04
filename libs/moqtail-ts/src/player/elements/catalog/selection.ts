@@ -246,7 +246,7 @@ if (import.meta.vitest) {
     test('LOCMAF is preferred over CMAF, each in a set of its own', () => {
       const pair = (name: string, extra: Partial<CatalogTrack>) => [
         track(name, { packaging: 'cmaf', altGroup: 1, ...extra }),
-        track(`${name}_locmaf`, { packaging: 'locmaf', locmafVersion: '0.3', altGroup: 1, ...extra }),
+        track(`${name}_locmaf`, { packaging: 'locmaf', packagingMetadata: { version: '0.4' }, altGroup: 1, ...extra }),
       ]
 
       const video = { codec: 'avc1.64001f', height: 720 }
@@ -262,12 +262,12 @@ if (import.meta.vitest) {
       expect(names(selectMedia(tracks, { probe }))).toEqual(['locmaf: v1_locmaf,v2_locmaf', 'locmaf: a_locmaf'])
 
       // An unsupported version leaves CMAF
-      const old = tracks.map((t) => (t.packaging === 'locmaf' ? { ...t, locmafVersion: '0.2' } : t))
+      const old = tracks.map((t) => (t.packaging === 'locmaf' ? { ...t, packagingMetadata: { version: '0.3' } } : t))
       expect(names(selectMedia(old, { probe }))).toEqual(['cmaf: v1,v2', 'cmaf: a'])
 
       const cameras = [
         track('main_cam', { packaging: 'cmaf', altGroup: 1, ...video }),
-        track('alt_cam', { packaging: 'locmaf', locmafVersion: '0.3', altGroup: 2, ...video }),
+        track('alt_cam', { packaging: 'locmaf', packagingMetadata: { version: '0.4' }, altGroup: 2, ...video }),
       ]
       expect(names(selectMedia(cameras, { probe }))).toEqual(['cmaf: main_cam'])
     })
@@ -277,7 +277,7 @@ if (import.meta.vitest) {
       const tracks = [
         track('v_loc', video),
         track('v_cmaf', { ...video, packaging: 'cmaf' }),
-        track('v_locmaf', { ...video, packaging: 'locmaf', locmafVersion: '0.3' }),
+        track('v_locmaf', { ...video, packaging: 'locmaf', packagingMetadata: { version: '0.4' } }),
       ]
 
       const mse = costFor([collectingSink({ packaging: 'cmaf' })])

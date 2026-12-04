@@ -1,0 +1,18 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "name": "@moqtail/plugin-abr",
+  "entryPointStrategy": "resolve",
+  "entryPoints": ["src/*/index.ts", "src/index.ts"],
+  "plugin": ["typedoc-plugin-markdown", "typedoc-vitepress-theme", "../moqtail-ts/typedoc-public.mjs"],
+  "out": "../../docs/ts/api/plugin-abr",
+  "docsRoot": "../../docs",
+  "sidebar": {
+    "collapsed": true
+  },
+  "readme": "none",
+  "disableSources": true,
+  "hideBreadcrumbs": true,
+  "hidePageHeader": true,
+  "excludeExternals": true,
+  "intentionallyNotExported": ["src/ml/policy.ts:Policy"]
+}

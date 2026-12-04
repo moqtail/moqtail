@@ -20,9 +20,11 @@ import type { MoqtObject } from '@/model/data/object'
 import type { TrackProperty } from '@/model/property/track_property'
 import type { Capabilities } from '@/player/element/define'
 import type { CatalogTrack } from '@/player/element/interfaces'
+import { packetOf, type Packet, type PadProperties } from '@/player/element/pad'
+import { acceptedInitData, initOnObjects, objectInitData } from '@/player/element/source/init_data'
 import { SwitchingSetSource } from '@/player/element/source/switching_set'
+import { renditionId } from '@/player/util/track'
 import { fragmentTime, mediaTimescale } from './bmff'
-import { acceptedInitData, objectInitData } from './init_data'
 import { cmafCapabilities, mimeTypeOf } from './track'
 
 /** Init data from the catalog or the CMAF config properties (MSF 5.1.7), timing from the `moof`. */
@@ -31,8 +33,8 @@ export class CmafSource extends SwitchingSetSource {
     return cmafCapabilities('out', role)
   }
 
-  mimeType(track: CatalogTrack): string {
-    return mimeTypeOf(track)
+  mediaProperties(track: CatalogTrack): Partial<PadProperties> {
+    return { mimeType: mimeTypeOf(track) }
   }
 
   acceptedInitData(track: CatalogTrack, trackProperties: TrackProperty[]): Uint8Array | undefined {
@@ -44,16 +46,16 @@ export class CmafSource extends SwitchingSetSource {
   }
 
   initOnObjects(track: CatalogTrack): boolean {
-    return track.init?.type === 'object-property'
+    return initOnObjects(track)
   }
 
-  mediaTime(track: CatalogTrack, object: MoqtObject, initData: Uint8Array | undefined): number | undefined {
-    if (!object.payload) return undefined
-    return fragmentTime(object.payload, track.timescale ?? (initData && mediaTimescale(initData)))
+  mediaTime(track: CatalogTrack, packet: Packet, carried: Partial<PadProperties>): number | undefined {
+    const { initData } = carried
+    return fragmentTime(packet.payload, track.timescale ?? (initData && mediaTimescale(initData)))
   }
 
-  packet(_track: CatalogTrack, object: MoqtObject, _initData: Uint8Array | undefined): MoqtObject | undefined {
-    return object
+  packet(track: CatalogTrack, object: MoqtObject, _initData: Uint8Array | undefined): Packet | undefined {
+    return packetOf(renditionId(track, this.context.catalog), object, object.payload!)
   }
 }
 
@@ -72,7 +74,9 @@ if (import.meta.vitest) {
     const c = await cmafChain([cmafTrack('v1', { init: property }), cmafTrack('v2', { init: property })], {
       respond: (_, options) => (requested(options) === 'v2' ? { trackProperties } : {}),
     })
+
     await flush()
+
     // v1 had nothing, so the set moved on to v2 and unsubscribed v1
     expect(c.client.sent('unsubscribe')).toEqual([0n])
     expect(c.sink.items()).toMatchObject([{ properties: { track: 'v2', initData: new Uint8Array([5]) } }])
@@ -81,9 +85,11 @@ if (import.meta.vitest) {
   test('object-property init data: packets before it are dropped, a change writes properties again', async () => {
     const c = await cmafChain([cmafTrack('v1', { init: { type: 'object-property', property: VideoConfig.TYPE } })])
     await flush()
+
     const [a, b] = [init(1).toKeyValuePair(), init(2).toKeyValuePair()]
     c.client.last.push(mediaObject(1, 0), mediaObject(1, 1, [a]), mediaObject(1, 2, [a]), mediaObject(2, 0, [b]))
     await flush()
+
     expect(c.trace()).toEqual(['props live,mimeType,track', 'props initData', '1.1', '1.2', 'props initData', '2.0'])
     expect(c.sink.items()[4]).toMatchObject({ properties: { initData: new Uint8Array([2]) } })
   })

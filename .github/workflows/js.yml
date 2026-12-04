@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: js-checks-${{ github.event.pull_request.number }}
+  group: js-checks-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -28,7 +28,9 @@ jobs:
         id: changed
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
         with:
-          files: libs/moqtail-ts/**
+          files: |
+            libs/moqtail-ts/**
+            libs/plugin-abr/**
 
   build-and-test:
     runs-on: ubuntu-latest

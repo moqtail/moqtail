@@ -21,7 +21,8 @@
 
 import { Attributes } from 'custom-media-element'
 import { afterEach, beforeAll } from 'vitest'
-import { abr, MlAbrController, ssts, SstsSource, type MOQtailPlayerOptions } from '@/player'
+import { abr, MlAbrController } from '@moqtail/plugin-abr'
+import { ssts, SstsSource, type MOQtailPlayerOptions } from '@/player'
 import { CatalogElement } from '@/player/elements/catalog/element'
 import { LiveBufferController } from '@/player/plugins/buffer/live'
 import { MOQtailVideoElement, defineMOQtailVideo } from '@/player/component'
@@ -186,6 +187,12 @@ describe('component', () => {
     el.removeAttribute('src')
     expect(el.player).toBeUndefined()
     await until(() => reloaded.state === 'destroyed', 'the old player destroyed')
+  })
+
+  test('an empty config.plugins installs no plugins, not the defaults', () => {
+    const el = create({ preload: 'none' }, { plugins: [] })
+    el.src = ch07.uri()
+    expect(el.player?.options.plugins).toEqual([])
   })
 
   test('SSTS through config.plugins: selectedIndex changes the switching set, without switch(), and -1 is automatic', async () => {

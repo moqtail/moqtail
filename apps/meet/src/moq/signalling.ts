@@ -1,5 +1,5 @@
 /**
- * Copyright 2025 The MOQtail Authors
+ * Copyright 2026 The MOQtail Authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,11 +22,10 @@ import {
   Location,
   ObjectForwardingPreference,
   ObjectStatus,
-  LocationFilter,
+  locationFilter,
   LocationFilterType,
   GroupOrder,
-  RequestError,
-  MessageParameter,
+  isRequestError,
 } from 'moqtail/model';
 
 const SIGNALLING_TRACK_NAME = 'signalling';
@@ -149,19 +148,19 @@ export async function setupSignalling(
   const subResponse = await moqClient.subscribe({
     fullTrackName: signalFTN,
     groupOrder: GroupOrder.Original,
-    locationFilter: new LocationFilter(LocationFilterType.NextObject),
+    locationFilter: locationFilter(LocationFilterType.NextObject),
     forward: true,
     priority: 1,
   });
 
   console.log('signalling: subscribe response', subResponse);
-  if (subResponse instanceof RequestError) {
+  if (isRequestError(subResponse)) {
     console.warn('signalling: subscribe failed', subResponse);
   } else {
     const { stream, subscribeOk } = subResponse;
     // Start above everything already on the track, so our join isn't before anyone's start.
-    const largest = subscribeOk.parameters.find(MessageParameter.isLargestObject);
-    if (largest) noteGroup(largest.location.group);
+    const largest = subscribeOk.parameters.largestObject;
+    if (largest) noteGroup(largest.group);
     const reader = stream.getReader();
     (async () => {
       try {

@@ -19,6 +19,7 @@ import { TrackSource } from './content_source'
 import { TrackProperty } from '../../model/property/track_property'
 
 /**
+ * @public
  * Describes a media/data track known to the client (either published locally or subscribed to).
  *
  *
@@ -27,7 +28,7 @@ import { TrackProperty } from '../../model/property/track_property'
  * const liveStream: ReadableStream<MoqtObject> = buildCameraStream()
  * const track: Track = {
  *   fullTrackName,
- *   trackSource: { live: liveStream },
+ *   trackSource: { live: new LiveTrackSource(liveStream) },
  *   publisherPriority: 0
  * }
  * client.addOrUpdateTrack(track)
@@ -39,7 +40,7 @@ import { TrackProperty } from '../../model/property/track_property'
  * recording.forEach(obj => cache.add(obj))
  * const track: Track = {
  *   fullTrackName,
- *   trackSource: { past: cache },
+ *   trackSource: { past: new StaticTrackSource(cache) },
  *   publisherPriority: 64
  * }
  * client.addOrUpdateTrack(track)
@@ -51,7 +52,7 @@ import { TrackProperty } from '../../model/property/track_property'
  * const liveStream = buildLiveReadableStream()
  * const track: Track = {
  *   fullTrackName,
- *   trackSource: { past: cache, live: liveStream },
+ *   trackSource: new HybridTrackSource(cache, liveStream),
  *   publisherPriority: 8
  * }
  * client.addOrUpdateTrack(track)

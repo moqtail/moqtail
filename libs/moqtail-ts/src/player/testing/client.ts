@@ -29,13 +29,7 @@ import type {
   SwitchOptions,
 } from '@/client/types'
 import { Location } from '@/model/common/location'
-import { ReasonPhrase } from '@/model/common/reason_phrase'
-import { PublishDoneStatusCode, RequestErrorCode } from '@/model/control/constant'
-import { FetchOk } from '@/model/control/fetch_ok'
-import { PublishDone } from '@/model/control/publish_done'
-import { RequestError } from '@/model/control/request_error'
-import { Setup } from '@/model/control/setup'
-import { SubscribeOk } from '@/model/control/subscribe_ok'
+import { PublishDoneStatusCode, RequestErrorCode } from '@/model/constants'
 import { ObjectForwardingPreference } from '@/model/data/constant'
 import { FullTrackName } from '@/model/data/full_track_name'
 import { MoqtObject } from '@/model/data/object'
@@ -44,6 +38,8 @@ import type { TrackProperty } from '@/model/property/track_property'
 import { Emitter } from '@/util/emitter'
 import { ObjectOrderer } from '@/client/ordering'
 import { factory } from '@/player/client_slot'
+import { isRequestError, requestError } from '@/model/messages'
+import type { FetchOk, PublishDone, RequestError, Setup, SubscribeOk } from '@/model/messages'
 
 /** How the fake answers a SUBSCRIBE or FETCH: refuse it, or accept it with these values. */
 export type FakeResponse = RequestError | { trackProperties?: TrackProperty[]; endOfTrack?: boolean }
@@ -70,6 +66,7 @@ export class FakeRequest {
     into?: FakeRequest,
   ) {
     let controller!: ReadableStreamDefaultController<MoqtObject>
+
     // highWaterMark 0: nothing is pulled ahead, so `unread` shows the reader's backpressure
     this.stream = into?.stream ?? new ReadableStream({ start: (c) => void (controller = c) }, { highWaterMark: 0 })
     this.#controller = into ? into.#controller : controller
@@ -106,16 +103,20 @@ export class FakeRequest {
    */
   end(status?: PublishDoneStatusCode): void {
     if (!this.#open) return
+
     this.#open = false
     this.#orderer?.flush()
+
     for (const target of this.#targets) for (const object of target.#parked.splice(0)) this.#controller.enqueue(object)
     if (!(this.#into && this.#into.#open) && !this.#targets.some((target) => target.#open)) this.#controller.close()
-    this.#done.resolve(status === undefined ? undefined : new PublishDone(status, 0n, new ReasonPhrase('')))
+
+    this.#done.resolve(status === undefined ? undefined : publishDone(status))
   }
 
   /** Errors the stream, as a reset or a lost session does. */
   reset(reason: unknown = new Error('reset')): void {
     if (!this.#open) return
+
     this.#open = false
     this.#controller.error(reason)
     this.#done.resolve(undefined)
@@ -137,7 +138,7 @@ export class FakeClient extends Emitter<ClientEvents> {
     options: SubscribeOptions | FetchOptions,
   ) => FakeResponse | Promise<FakeResponse> = () => ({})
   /** The peer's SETUP. */
-  serverSetup = new Setup([])
+  serverSetup: Setup = { kind: 'setup', options: {} }
   /** Decides each REQUEST_UPDATE; throw to fail it. */
   update: (args: SubscribeUpdateOptions) => void | Promise<void> = () => {}
   #terminated = false
@@ -162,8 +163,10 @@ export class FakeClient extends Emitter<ClientEvents> {
   /** Ends the session, as a lost connection does: open requests error. */
   drop(reason?: unknown): void {
     if (this.#terminated) return
+
     this.#terminated = true
     for (const request of this.requests) request.reset(reason)
+
     this.emit('sessionterminated', reason)
   }
 
@@ -174,27 +177,40 @@ export class FakeClient extends Emitter<ClientEvents> {
 
   async subscribe(options: SubscribeOptions): Promise<RequestError | SubscribeResult> {
     const response = await this.#respond('subscribe', options)
-    if (response instanceof RequestError) return response
+    if (isRequestError(response)) return response
+
     const request = this.#open('subscribe', options)
-    const subscribeOk = SubscribeOk.create(request.requestId, [], response.trackProperties ?? [])
+    const subscribeOk = subscribeOkFor(request.requestId, response.trackProperties)
+
     return { requestId: request.requestId, subscribeOk, stream: request.stream, done: request.done }
   }
 
   async fetch(options: FetchOptions): Promise<RequestError | FetchResult> {
     const response = await this.#respond('fetch', options)
-    if (response instanceof RequestError) return response
+    if (isRequestError(response)) return response
+
     const request = this.#open('fetch', options)
-    const fetchOk = new FetchOk(response.endOfTrack ?? false, new Location(0n, 0n), [], response.trackProperties ?? [])
+    const fetchOk: FetchOk = {
+      kind: 'fetchOk',
+      endOfTrack: response.endOfTrack ?? false,
+      endLocation: new Location(0n, 0n),
+      parameters: {},
+      trackProperties: response.trackProperties ?? [],
+    }
+
     return { requestId: request.requestId, fetchOk, stream: request.stream }
   }
 
   /** The new request delivers into the subscription it switches from. */
   async switch(args: SwitchOptions): Promise<RequestError | SubscribeResult> {
     const from = this.request(args.switchFromRequestId)
+
     const response = await this.#respond('switch', args, args.newSubscribeOptions)
-    if (response instanceof RequestError) return response
+    if (isRequestError(response)) return response
+
     const request = this.#open('subscribe', args.newSubscribeOptions, from)
-    const subscribeOk = SubscribeOk.create(request.requestId, [], response.trackProperties ?? [])
+    const subscribeOk = subscribeOkFor(request.requestId, response.trackProperties)
+
     return { requestId: request.requestId, subscribeOk, stream: request.stream, done: from?.done ?? request.done }
   }
 
@@ -238,15 +254,25 @@ export class FakeClient extends Emitter<ClientEvents> {
   #open(kind: 'subscribe' | 'fetch', options: SubscribeOptions | FetchOptions, into?: FakeRequest): FakeRequest {
     const request = new FakeRequest(kind, this.#nextId++, options, into)
     const ordering = options.ordering ?? this.options.ordering
+
     if (this.ordered && ordering && ordering !== 'none')
       request.order(ordering, (from, to) => this.emit('orderinggap', request.requestId, from, to))
+
     this.requests.push(request)
     return request
   }
 }
 
 /** A REQUEST_ERROR with `code`, for `respond`. */
-export const refuse = (code = RequestErrorCode.DoesNotExist) => new RequestError(code, 0n, new ReasonPhrase('refused'))
+export const refuse = (code = RequestErrorCode.DoesNotExist) => requestError(code, 'refused')
+
+function publishDone(statusCode: PublishDoneStatusCode): PublishDone {
+  return { kind: 'publishDone', statusCode, streamCount: 0n, errorReason: '' }
+}
+
+function subscribeOkFor(trackAlias: bigint, trackProperties: TrackProperty[] = []): SubscribeOk {
+  return { kind: 'subscribeOk', trackAlias, parameters: {}, trackProperties }
+}
 
 /** A media object at `group`.`object` of `track`, with a payload and optional object properties. */
 export function mediaObject(
@@ -284,11 +310,14 @@ export async function gzip(bytes: Uint8Array): Promise<Uint8Array> {
 export function fakeClients(open: (index: number) => Promise<void> = () => Promise.resolve(), serverSetup?: Setup) {
   const clients: FakeClient[] = []
   const saved = factory.createClient
+
   factory.createClient = (options) => {
     const client = new FakeClient(options, open(clients.length))
     if (serverSetup) client.serverSetup = serverSetup
+
     clients.push(client)
     return client as unknown as MOQtailClient
   }
+
   return { clients, restore: () => (factory.createClient = saved) }
 }

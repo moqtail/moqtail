@@ -3,7 +3,10 @@
   "changelog": ["@changesets/changelog-github", { "repo": "moqtail/moqtail" }],
   "commit": false,
   "fixed": [],
-  "linked": [["moqtail-rs", "relay", "client", "moqtail-ssts", "relay-api", "relay-hooks"]],
+  "linked": [
+    ["moqtail-rs", "relay", "client", "moqtail-ssts", "relay-api", "relay-hooks"],
+    ["moqtail", "@moqtail/plugin-abr"]
+  ],
   "access": "public",
   "baseBranch": "main",
   "updateInternalDependencies": "patch",

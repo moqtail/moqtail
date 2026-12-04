@@ -20,23 +20,34 @@
  */
 
 import type { MOQtailClient } from '@/client/client'
-import type { FetchOptions, FetchResult, SubscribeOptions, SubscribeResult, SwitchOptions } from '@/client/types'
+import type {
+  FetchOptions,
+  FetchResult,
+  ObjectOrdering,
+  SubscribeOptions,
+  SubscribeResult,
+  SwitchOptions,
+} from '@/client/types'
 import { Location } from '@/model/common/location'
-import { GroupOrder, LocationFilterType, PublishDoneStatusCode } from '@/model/control/constant'
-import { RequestError } from '@/model/control/request_error'
+import type { Tuple } from '@/model/common/tuple'
+import { GroupOrder, LocationFilterType, PublishDoneStatusCode } from '@/model/constants'
+import { ObjectForwardingPreference, ObjectStatus } from '@/model/data/constant'
 import { FullTrackName } from '@/model/data/full_track_name'
 import type { MoqtObject } from '@/model/data/object'
-import { FillParameters } from '@/model/parameter/message/fill_parameters'
-import { LocationFilter } from '@/model/parameter/message/location_filter'
+import { locationFilter } from '@/model/parameters'
 import type { ElementContext } from '@/player/element/context'
 import type { CatalogTrack, RequestHooks, TimelineReader } from '@/player/element/interfaces'
-import type { Pad, PadProperties } from '@/player/element/pad'
+import type { Packet, Pad, PadProperties } from '@/player/element/pad'
 import { DEFAULT_MEDIA_ORDERING, MEDIA_PRIORITY } from '@/player/constants'
 import { trackIdentifier } from '@/player/msf_url'
+import { deepEqual } from '@/player/util/json'
 import { renditionId, trackKey } from '@/player/util/track'
 import { beyond, reached, type End } from './ranges'
 import { GroupTimes } from './seek'
 import type { Packaging } from './switching_set'
+import { isRequestError } from '@/model/messages'
+import type { RequestError } from '@/model/messages'
+import type { LocationFilter } from '@/model/parameters'
 
 /** The abort reason of an attempt that a new request replaces: it's ended once that one is answered. */
 export const REPLACED = Symbol('replaced')
@@ -48,7 +59,14 @@ export const REPLACED = Symbol('replaced')
 export type Outcome = 'ended' | 'done' | 'failed' | 'rejected' | 'stopped'
 
 export type Accepted = SubscribeResult | FetchResult
-type TrackProperties = SubscribeResult['subscribeOk']['trackProperties']
+export type TrackProperties = SubscribeResult['subscribeOk']['trackProperties']
+
+/** A request that was read from before its source existed. */
+export interface ReadAhead {
+  accepted: Accepted
+  /** What was read from its stream, in order: the source's reader goes on after them. */
+  objects: readonly MoqtObject[]
+}
 
 /** What a request asks for. */
 export interface Target {
@@ -72,6 +90,27 @@ interface SoftSwitch {
   accepted: Promise<RequestError | SubscribeResult>
 }
 
+/** What every media request of a track carries; the hooks may change it. */
+export function mediaRequest(namespace: Tuple, nameBytes: Uint8Array, ordering: ObjectOrdering | undefined) {
+  return {
+    fullTrackName: FullTrackName.tryNew(namespace, nameBytes),
+    priority: MEDIA_PRIORITY,
+    groupOrder: GroupOrder.Original,
+    ordering: ordering ?? DEFAULT_MEDIA_ORDERING,
+  }
+}
+
+/** The FETCH filter from `start`, through `end` or to the end of the track. */
+export function fetchFilter(start: Location, end: End | undefined): LocationFilter {
+  const { group, object } = start
+  if (!end) return locationFilter(LocationFilterType.AbsoluteStart, group, object)
+
+  if (end.object === undefined)
+    return locationFilter(LocationFilterType.AbsoluteStartGroupEnd, group, object, end.group)
+
+  return locationFilter(LocationFilterType.AbsoluteRange, group, object, end.group, end.object)
+}
+
 /** Sends a SUBSCRIBE through the hooks: they change the options last and hear the accepted result. */
 async function sendSubscribe(
   client: MOQtailClient,
@@ -81,7 +120,9 @@ async function sendSubscribe(
 ): Promise<RequestError | SubscribeResult> {
   const sent = hooks?.subscribe?.(track, options) ?? options
   const result = await client.subscribe(sent)
-  if (!(result instanceof RequestError)) hooks?.subscribed?.(track, result, sent)
+
+  if (!isRequestError(result)) hooks?.subscribed?.(track, result, sent)
+
   return result
 }
 
@@ -94,7 +135,9 @@ async function sendFetch(
 ): Promise<RequestError | FetchResult> {
   const sent = hooks?.fetch?.(track, options) ?? options
   const result = await client.fetch(sent)
-  if (!(result instanceof RequestError)) hooks?.fetched?.(track, result, sent)
+
+  if (!isRequestError(result)) hooks?.fetched?.(track, result, sent)
+
   return result
 }
 
@@ -107,7 +150,9 @@ export async function sendSwitch(
 ): Promise<RequestError | SubscribeResult> {
   const sent = hooks?.subscribe?.(track, options.newSubscribeOptions) ?? options.newSubscribeOptions
   const result = await client.switch({ ...options, newSubscribeOptions: sent })
-  if (!(result instanceof RequestError)) hooks?.subscribed?.(track, result, sent)
+
+  if (!isRequestError(result)) hooks?.subscribed?.(track, result, sent)
+
   return result
 }
 
@@ -125,6 +170,8 @@ export class Delivery {
   /** Where the request being read stops. */
   #stop: End | undefined
   #soft: SoftSwitch | undefined
+  /** An adopted request, until it's read. */
+  #readAhead: ReadAhead | undefined
   /** This source's accepted requests, each with the spans its `orderinggap`s skip, oldest first. */
   readonly #gaps = new Map<bigint, { from: Location; resume: Location }[]>()
   /** The client whose `orderinggap` reports are heard: the one `#gaps`' requests were sent on. */
@@ -156,6 +203,7 @@ export class Delivery {
     this.#context = context
     this.#hooks = hooks
     this.#packaging = packaging
+
     context.signal.addEventListener('abort', () => {
       this.#retire()
       this.#listening?.off('orderinggap', this.#gapped)
@@ -184,8 +232,10 @@ export class Delivery {
     this.#stop = target.end
     // A live request after delivered data starts at a later group: the sink should expect the jump
     if (track.isLive && this.#last && !target.start && this.seeks === 0) this.gap = true
+
     const client = this.#context.client
     let accepted: RequestError | Accepted | undefined
+
     try {
       const request = ready ?? this.request(track, target)
       accepted = await untilAborted(request, signal, (late) => cancel(client, late))
@@ -194,18 +244,25 @@ export class Delivery {
     } finally {
       if (!signal.aborted) this.#retire()
     }
+
     if (accepted === undefined) return 'stopped'
-    if (accepted instanceof RequestError) return 'rejected'
-    const initData = this.#initDataOf(track, trackPropertiesOf(accepted))
+    if (isRequestError(accepted)) return 'rejected'
+
+    const trackProperties = trackPropertiesOf(accepted)
+    const initData = this.#initDataOf(track, trackProperties)
+
     if (initData === false) {
       void cancel(client, accepted)
       return 'rejected'
     }
-    await this.#announce(track, initData)
+
+    await this.#announce(track, initData, trackProperties)
     this.#current = { client, accepted }
     this.#closed = false
+
     const outcome = await this.#read(track, accepted, signal)
     this.#endRead(accepted, outcome, signal)
+
     return outcome
   }
 
@@ -213,28 +270,31 @@ export class Delivery {
   request(track: CatalogTrack, target: Target): Promise<RequestError | Accepted> {
     const client = this.#context.client
     let request: Promise<RequestError | Accepted>
+
     if (target.fetch) {
-      const { group, object } = target.start ?? this.#resumeAt(track)
-      const end = target.end
-      const locationFilter = !end
-        ? new LocationFilter(LocationFilterType.AbsoluteStart, group, object)
-        : end.object === undefined
-          ? new LocationFilter(LocationFilterType.AbsoluteStartGroupEnd, group, object, end.group)
-          : new LocationFilter(LocationFilterType.AbsoluteRange, group, object, end.group, end.object)
+      const locationFilter = fetchFilter(target.start ?? this.#resumeAt(track), target.end)
       request = sendFetch(client, this.#hooks, track, { ...this.#common(track), locationFilter })
     } else {
       request = sendSubscribe(client, this.#hooks, track, this.subscribeOptions(track, target))
     }
-    this.#hear(request)
+
+    this.hear(request)
     return request
   }
 
+  /** Takes over `readAhead`, for a `play` with its request: its read starts with the objects already read. */
+  adopt(readAhead: ReadAhead): void {
+    this.#readAhead = readAhead
+    this.hear(Promise.resolve(readAhead.accepted))
+  }
+
   /** Hears the `orderinggap` reports of `request` once it's accepted. */
-  #hear(request: Promise<RequestError | Accepted>): void {
+  hear(request: Promise<RequestError | Accepted>): void {
     const client = this.#context.client
     void request.then(
       (accepted) => {
-        if (accepted instanceof RequestError) return
+        if (isRequestError(accepted)) return
+
         if (client !== this.#listening) {
           this.#listening?.off('orderinggap', this.#gapped)
           client.on('orderinggap', this.#gapped)
@@ -255,15 +315,17 @@ export class Delivery {
   subscribeOptions(track: CatalogTrack, target: Target): SubscribeOptions {
     const start = target.start
     const fill = start && target.fill
-    const locationFilter = fill
-      ? new LocationFilter(LocationFilterType.NextObject)
+    const filter = fill
+      ? locationFilter(LocationFilterType.NextObject)
       : start
-        ? new LocationFilter(LocationFilterType.AbsoluteStart, start.group, start.object)
-        : new LocationFilter(LocationFilterType.RelativeStart, 0n)
+        ? locationFilter(LocationFilterType.AbsoluteStart, start.group, start.object)
+        : locationFilter(LocationFilterType.RelativeStart, 0n)
+
     const parameters = fill
-      ? [new FillParameters([new LocationFilter(LocationFilterType.AbsoluteStart, start.group, 0n)])]
+      ? { fillParameters: { locationFilter: locationFilter(LocationFilterType.AbsoluteStart, start.group, 0n) } }
       : undefined
-    return { ...this.#common(track), locationFilter, ...(parameters && { parameters }) }
+
+    return { ...this.#common(track), locationFilter: filter, ...(parameters && { parameters }) }
   }
 
   /** Stops the request being read after `end`; later objects aren't written. */
@@ -274,7 +336,7 @@ export class Delivery {
   /** Expects `track` on the stream being read, after a `SWITCH_FROM` switch; the old track's objects after `end` are dropped. */
   expectSwitch(soft: SoftSwitch | undefined): void {
     this.#soft = soft
-    if (soft) this.#hear(soft.accepted)
+    if (soft) this.hear(soft.accepted)
   }
 
   /**
@@ -304,14 +366,20 @@ export class Delivery {
     return new Location(last.location.group + 1n, 0n)
   }
 
-  #trackProperties(track: CatalogTrack, initData: Uint8Array | undefined): Partial<PadProperties> {
+  #trackProperties(
+    track: CatalogTrack,
+    initData: Uint8Array | undefined,
+    trackProperties: TrackProperties,
+  ): Partial<PadProperties> {
     const duration =
       this.duration ?? (!track.isLive && track.trackDuration !== undefined ? track.trackDuration / 1000 : undefined)
+
     const latency = track.targetLatency ?? track.buffers?.target
     const window = track.isLive ? track.accessibleWindowTime : undefined
+
     return {
       track: renditionId(track, this.#context.catalog),
-      mimeType: this.#packaging.mimeType(track),
+      ...this.#packaging.mediaProperties(track, trackProperties),
       live: track.isLive,
       ...(duration !== undefined && { duration }),
       ...(latency !== undefined && { targetLatency: latency / 1000 }),
@@ -326,9 +394,11 @@ export class Delivery {
     const key = trackKey(track)
     const groupDuration =
       track.maxGroupDuration !== undefined ? track.maxGroupDuration / 1000 : this.times.groupDuration(key)
+
     const range = this.#timelineOf(track)?.range
     const current = this.#properties?.seekable
     const moved = range && (current?.start !== range.start / 1000 || current.end !== range.end / 1000)
+
     return {
       ...(groupDuration !== undefined && { groupDuration }),
       ...(moved && { seekable: { start: range.start / 1000, end: range.end / 1000 } }),
@@ -339,30 +409,42 @@ export class Delivery {
   #timelineOf(track: CatalogTrack): TimelineReader | undefined {
     const key = trackKey(track)
     if (this.#timeline?.track === key) return this.#timeline.reader
+
     const entry: { track: string; reader?: TimelineReader | undefined } = { track: key }
     this.#timeline = entry
+
     void this.#context.catalog?.timeline(track).then((reader) => {
       entry.reader = reader
     })
+
     return undefined
   }
 
   async #read(track: CatalogTrack, accepted: Accepted, signal: AbortSignal): Promise<Outcome> {
     const reader = accepted.stream.getReader()
+    const ahead = this.#readAhead?.accepted === accepted ? [...this.#readAhead.objects] : []
+    this.#readAhead = undefined
+
     const stop = () => void reader.cancel().catch(() => {})
     signal.addEventListener('abort', stop, { once: true })
+
     let endOfTrack = false
     let current = track
     // The track a `SWITCH_FROM` switch left on this stream: its late objects are dropped
     let retired: string | undefined
+
     try {
       for (;;) {
-        const { done, value } = await reader.read()
+        const next = ahead.shift()
+        const { done, value } = next ? ({ done: false, value: next } as const) : await reader.read()
+
         // An abort cancels the reader too, which also reads as done
         if (done && !signal.aborted) this.#closed = true
         if (done || signal.aborted) break
+
         const soft = this.#soft
         const key = soft || retired ? trackOf(value) : undefined
+
         if (soft && key === trackKey(soft.track)) {
           // The switch target's first object: the pad carries its track from here
           const entered = await this.#enter(soft)
@@ -376,11 +458,14 @@ export class Delivery {
           if (beyond(value.location, soft.end) || reached(value, soft.end)) soft.drained = true
           if (beyond(value.location, soft.end)) continue
         }
+
         // Only the current track gets here, and #enter made its request the current one
         if (!value.hasStatus() && this.#skipped(this.#current!.accepted.requestId, value.location)) continue
+
         const end = this.#stop
         if (end && beyond(value.location, end)) return 'done'
         if (value.isEndOfTrack()) endOfTrack = true
+
         // End of group carries no media, and end of track becomes the eos
         if (!value.hasStatus() && value.payload) await this.#write(current, value)
         if (end && reached(value, end)) return 'done'
@@ -391,12 +476,15 @@ export class Delivery {
       signal.removeEventListener('abort', stop)
       reader.releaseLock()
     }
+
     if (signal.aborted) return 'stopped'
+
     const ended =
       'fetchOk' in accepted
         ? endOfTrack || accepted.fetchOk.endOfTrack
         : // MSF 11.4 says SUBSCRIBE_DONE; moqt-22 calls it PUBLISH_DONE, with TRACK_ENDED for the end
           (await accepted.done)?.statusCode === PublishDoneStatusCode.TrackEnded
+
     // A request with an end that closes early was cut there by the publisher, or an update
     return ended ? 'ended' : this.#stop ? 'done' : 'failed'
   }
@@ -416,40 +504,53 @@ export class Delivery {
   #skipped(requestId: bigint, location: Location): boolean {
     const spans = this.#gaps.get(requestId)
     if (!spans) return false
+
     while (spans[0] && location.compare(spans[0].resume) >= 0) {
       spans.shift()
       this.gap = true
     }
+
     return spans[0] !== undefined && location.compare(spans[0].from) >= 0
   }
 
   /** The first object of a `SWITCH_FROM` target: its request becomes the one being read. */
   async #enter(soft: SoftSwitch): Promise<CatalogTrack | undefined> {
     this.#soft = undefined
+
     const accepted = await soft.accepted
-    if (accepted instanceof RequestError) return undefined
-    const initData = this.#initDataOf(soft.track, accepted.subscribeOk.trackProperties)
+    if (isRequestError(accepted)) return undefined
+
+    const { trackProperties } = accepted.subscribeOk
+    const initData = this.#initDataOf(soft.track, trackProperties)
     if (initData === false) return undefined
+
     // Before the write: a switch issued meanwhile must see the new request as the current one
     if (this.#current) this.#current.accepted = accepted
-    await this.#announce(soft.track, initData)
+
+    await this.#announce(soft.track, initData, trackProperties)
     return soft.track
   }
 
-  /** Writes the properties of `track`, with the init data its request was accepted with. */
-  async #announce(track: CatalogTrack, initData: Uint8Array | undefined): Promise<void> {
-    await this.#setProperties(this.#trackProperties(track, initData))
+  /** Writes the properties of `track`, with the init data and track properties its request was accepted with. */
+  async #announce(
+    track: CatalogTrack,
+    initData: Uint8Array | undefined,
+    trackProperties: TrackProperties,
+  ): Promise<void> {
+    await this.#setProperties(this.#trackProperties(track, initData, trackProperties))
     if (initData) this.#initFor = trackKey(track)
   }
 
   /** Forgets the request read last. A replaced subscription ends once its replacement is answered, others now. */
   #endRead(accepted: Accepted, outcome: Outcome, signal: AbortSignal): void {
     const current = this.#current!
+
     // `#enter` may have made a switch target's request the current one
     this.#gaps.delete(accepted.requestId)
     this.#gaps.delete(current.accepted.requestId)
     this.#current = undefined
     this.#soft = undefined
+
     // moqt-22 9.5 allows both subscriptions at once
     if (outcome === 'stopped' && signal.reason === REPLACED && 'subscribeOk' in current.accepted) {
       this.#retiring = current
@@ -463,7 +564,9 @@ export class Delivery {
     const initData = this.#packaging.objectInitData(track, object)
     // Packets of a track with init data on its objects can't be decoded before the first one
     if (!initData && this.#packaging.initOnObjects(track) && this.#initFor !== key) return
+
     const packet = this.#packaging.packet(track, object, initData ?? this.#properties?.initData)
+
     if (!packet) {
       // The rest of its group depends on it (CMSF 3.4)
       const resume = new Location(object.location.group + 1n, 0n)
@@ -471,6 +574,7 @@ export class Delivery {
       this.gap = true
       return
     }
+
     if (this.seeks > 0) {
       this.gap = false
       await this.#answerSeeks('ok')
@@ -478,18 +582,23 @@ export class Delivery {
       this.gap = false
       await this.pad.write({ type: 'event', event: { type: 'discontinuity', reason: 'gap' } })
     }
+
     if (initData) {
       await this.#setProperties({ initData })
       this.#initFor = key
     }
-    await this.pad.write({ type: 'packet', object: packet })
+
+    await this.pad.write({ type: 'packet', packet })
+
     const previous = this.#last
     this.#last = { track: key, location: object.location }
     this.delivered = true
+
     if (previous?.location.group !== object.location.group || previous.track !== key) {
       this.#recordTime(track, packet)
       await this.#setProperties(this.#groupProperties(track))
     }
+
     const changed = previous !== undefined && previous.track !== key
     // Also after a `track` property, as when a failed switch target falls back to the old track
     if (changed || this.#announced) this.onTrackStart?.(track, changed)
@@ -509,32 +618,29 @@ export class Delivery {
   }
 
   /** The media time of a group's first delivered object. */
-  #recordTime(track: CatalogTrack, object: MoqtObject): void {
-    const time = this.#packaging.mediaTime(track, object, this.#properties?.initData)
-    if (time !== undefined) this.times.record(trackKey(track), object.location.group, time)
+  #recordTime(track: CatalogTrack, packet: Packet): void {
+    const time = this.#packaging.mediaTime(track, packet, this.#properties ?? {})
+    if (time !== undefined) this.times.record(trackKey(track), packet.location.group, time)
   }
 
-  /** Writes what changed; the first item carries everything. */
+  /** Writes what changed, an `undefined` value clearing its key; the first item carries everything. */
   async #setProperties(next: Partial<PadProperties>): Promise<void> {
     const changed: Record<string, unknown> = {}
+
     for (const [key, value] of Object.entries(next)) {
       const current = (this.#properties as Record<string, unknown> | undefined)?.[key]
-      if (value !== undefined && !sameValue(current, value)) changed[key] = value
+      if (!deepEqual(current, value)) changed[key] = value
     }
+
     if (this.#properties && Object.keys(changed).length === 0) return
     this.#properties = { ...this.#properties, ...changed }
     if (changed['track'] !== undefined) this.#announced = true
+
     await this.pad.write({ type: 'properties', properties: changed })
   }
 
-  /** What every request of `track` carries; the hooks may change it. */
   #common(track: CatalogTrack) {
-    return {
-      fullTrackName: FullTrackName.tryNew(track.namespace, track.nameBytes),
-      priority: MEDIA_PRIORITY,
-      groupOrder: GroupOrder.Original,
-      ordering: this.#context.player.options.objectOrdering ?? DEFAULT_MEDIA_ORDERING,
-    }
+    return mediaRequest(track.namespace, track.nameBytes, this.#context.player.options.objectOrdering)
   }
 
   /** The init data a request of `track` was accepted with, or `false` when it's invalid. */
@@ -553,18 +659,13 @@ export class Delivery {
   }
 }
 
-function trackPropertiesOf(accepted: Accepted): TrackProperties {
+export function trackPropertiesOf(accepted: Accepted): TrackProperties {
   return 'fetchOk' in accepted ? accepted.fetchOk.trackProperties : accepted.subscribeOk.trackProperties
 }
 
 /** The key of the track an object or a request is for. */
 export function trackOf(named: { fullTrackName: FullTrackName }): string {
   return trackIdentifier(named.fullTrackName.namespace, named.fullTrackName.name)
-}
-
-function sameValue(a: unknown, b: unknown): boolean {
-  if (a instanceof Uint8Array && b instanceof Uint8Array) return a.length === b.length && a.every((x, i) => x === b[i])
-  return a === b
 }
 
 /** The request's result, or undefined once `signal` aborts first; a late result goes to `late`. */
@@ -574,7 +675,9 @@ function untilAborted<T>(request: Promise<T>, signal: AbortSignal, late: (result
       request.then(late, () => {})
       resolve(undefined)
     }
+
     if (signal.aborted) return onAbort()
+
     signal.addEventListener('abort', onAbort, { once: true })
     request.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
   })
@@ -582,7 +685,8 @@ function untilAborted<T>(request: Promise<T>, signal: AbortSignal, late: (result
 
 /** Ends a request this source no longer reads. A lost session already ended it. */
 export async function cancel(client: MOQtailClient, result: RequestError | Accepted): Promise<void> {
-  if (result instanceof RequestError) return
+  if (isRequestError(result)) return
+
   try {
     await ('fetchOk' in result ? client.fetchCancel(result.requestId) : client.unsubscribe(result.requestId))
   } catch {
@@ -601,6 +705,7 @@ if (import.meta.vitest) {
     test('live: SUBSCRIBE from the next group at priority 128, properties first, eos once on TRACK_ENDED', async () => {
       const c = await cmafChain([cmafTrack('v1', { init: { type: 'inline', data: new Uint8Array([9]) } })])
       await flush()
+
       const [sent] = c.client.sent<SubscribeOptions>('subscribe')
       expect(sent).toMatchObject({ priority: 128, groupOrder: GroupOrder.Original })
       expect(sent!.locationFilter).toMatchObject({ filterType: LocationFilterType.RelativeStart, startGroup: 0n })
@@ -608,6 +713,7 @@ if (import.meta.vitest) {
       c.client.last.push(mediaObject(1, 0), mediaObject(1, 1), endOfTrack(1, 2))
       c.client.last.end(PublishDoneStatusCode.TrackEnded)
       await flush()
+
       expect(c.trace()).toEqual(['props initData,live,mimeType,track', '1.0', '1.1', 'eos'])
       expect(c.sink.items()[0]).toMatchObject({
         properties: { track: 'v1', mimeType: 'video/mp4; codecs="avc1.64001f"', live: true },
@@ -619,6 +725,7 @@ if (import.meta.vitest) {
         respond: () => ({ endOfTrack: true }),
       })
       await flush()
+
       const [sent] = c.client.sent<FetchOptions>('fetch')
       expect(sent).toMatchObject({ priority: 128 })
       expect(sent!.locationFilter).toMatchObject({
@@ -626,9 +733,11 @@ if (import.meta.vitest) {
         startGroup: 0n,
         startObject: 0n,
       })
+
       c.client.last.push(mediaObject(1))
       c.client.last.end()
       await flush()
+
       expect(c.trace()).toEqual(['props duration,live,mimeType,track', '1.0', 'eos'])
       expect(c.sink.items()[0]).toMatchObject({ properties: { live: false, duration: 4 } })
     })
@@ -639,11 +748,14 @@ if (import.meta.vitest) {
         catalog: fakeCatalog([], timeline),
       })
       await flush()
+
       c.client.last.push(timedObject(1, 0), timedObject(2, 2))
       await flush()
+
       timeline.range = { start: 2000, end: 6000 }
       c.client.last.push(timedObject(3, 4))
       await flush()
+
       expect(c.sink.items().flatMap((i) => (i.type === 'properties' ? [i.properties] : []))).toEqual([
         expect.objectContaining({ targetLatency: 1.5 }),
         { seekable: { start: 0, end: 4 } },
@@ -652,15 +764,40 @@ if (import.meta.vitest) {
       ])
     })
 
+    test('objects without a payload never reach the pad', async () => {
+      const { MoqtObject } = await import('@/model/data/object')
+      const empty = (object: number, status: ObjectStatus) =>
+        MoqtObject.newWithStatus(
+          FullTrackName.tryNew('ns', 'v1'),
+          new Location(1n, BigInt(object)),
+          0,
+          ObjectForwardingPreference.Subgroup,
+          0,
+          null,
+          status,
+        )
+
+      const c = await cmafChain([cmafTrack('v1')])
+      await flush()
+
+      c.client.last.push(mediaObject(1, 0), empty(1, ObjectStatus.Normal), empty(2, ObjectStatus.EndOfGroup))
+      await flush()
+
+      expect(c.trace()).toEqual(['props live,mimeType,track', '1.0'])
+    })
+
     test("the sink's backpressure stops the read loop", async () => {
       const blocked = Promise.withResolvers<void>()
       const c = await cmafChain([cmafTrack('v1')])
       c.sink.slow = () => blocked.promise
       await flush()
+
       for (let i = 0; i < 50; i++) c.client.last.push(mediaObject(1, i))
       await flush()
+
       // A connection queues 32 items, so most of the 50 objects stay unread
       expect(c.client.last.unread).toBeGreaterThan(10)
+
       blocked.resolve()
       await flush()
       expect(c.client.last.unread).toBe(0)
@@ -672,8 +809,10 @@ if (import.meta.vitest) {
         subscribe: (_, options) => ({ ...options, priority: 7 }),
         subscribed: (track, result, options) => heard.push([track.name, result.requestId, options.priority]),
       }
+
       const c = await cmafChain([cmafTrack('v1')], { cmaf: { requests } })
       await flush()
+
       expect(c.client.sent<SubscribeOptions>('subscribe')[0]!.priority).toBe(7)
       expect(heard).toEqual([['v1', 0n, 7]])
     })
@@ -684,14 +823,17 @@ if (import.meta.vitest) {
       expect(c.client.sent<SubscribeOptions>('subscribe')[0]!.ordering).toEqual({ window: { durationMs: 150 } })
       c.client.last.push(mediaObject(1, 0))
       await flush()
+
       c.client.emit('orderinggap', 0n, new Location(1n, 1n), new Location(1n, 3n))
       c.client.emit('orderinggap', 9n, new Location(2n, 0n), new Location(2n, 1n)) // another request's
       c.client.last.push(mediaObject(1, 3), mediaObject(1, 1), mediaObject(2, 0), mediaObject(2, 1))
       await flush()
+
       // Whole groups missing: packets resume at the next one
       c.client.emit('orderinggap', 0n, new Location(3n, 0n), new Location(4n, 0n))
       c.client.last.push(mediaObject(4, 0))
       await flush()
+
       expect(c.trace()).toEqual(['props live,mimeType,track', '1.0', 'gap', '2.0', '2.1', 'gap', '4.0'])
     })
 
@@ -700,11 +842,14 @@ if (import.meta.vitest) {
       const c = await cmafChain([cmafTrack('v1')])
       c.sink.slow = () => blocked.promise
       await flush()
+
       for (let i = 0; i < 50; i++) c.client.last.push(mediaObject(1, i))
       c.client.last.push(mediaObject(2, 0))
       await flush()
+
       c.client.emit('orderinggap', 0n, new Location(2n, 1n), new Location(2n, 2n))
       c.client.last.push(mediaObject(2, 2), mediaObject(3, 0))
+
       blocked.resolve()
       await flush()
       expect(c.trace().slice(-5)).toEqual(['1.48', '1.49', '2.0', 'gap', '3.0'])
@@ -714,7 +859,14 @@ if (import.meta.vitest) {
       const catalog = Object.assign(fakeCatalog(), { namespace: new Tuple([TupleField.fromUtf8('other')]) })
       const c = await cmafChain([cmafTrack('v1')], { catalog })
       await flush()
+
+      c.client.last.push(mediaObject(1))
+      await flush()
+
       expect(c.sink.items()[0]).toMatchObject({ properties: { track: 'ns--v1' } })
+      expect(c.sink.items()).toContainEqual(
+        expect.objectContaining({ packet: expect.objectContaining({ track: 'ns--v1' }) }),
+      )
     })
   })
 

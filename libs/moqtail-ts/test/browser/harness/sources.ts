@@ -48,3 +48,5 @@ export const ch07 = source('moqtail/ch07', { live: true, gop: 2 })
 export const ch07_all = source('moqtail/ch07_all', { live: true })
 /** `ch07` as VOD. */
 export const ch07_vod = source('moqtail/ch07_vod', { live: false, gop: 2 })
+/** 720p video and audio, each as CMAF and as LOC stamped in epoch µs. */
+export const testsrc = source('moqtail/testsrc', { live: true, gop: 2 })

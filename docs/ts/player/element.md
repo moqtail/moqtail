@@ -73,10 +73,11 @@ The element reads `config` when it loads a source, so set it before `src`, or ca
 
 ### Choose the plugins
 
-When `config.plugins` is unset, the element installs two plugins: `liveBuffer()`, which holds the live latency, and `abr()`, which switches renditions. A list replaces both, so list the ones you want to keep:
+When `config.plugins` is unset, the element installs two plugins: `liveBuffer()`, which holds the live latency, and `abr()` from `@moqtail/plugin-abr`, which switches renditions. A list replaces both, so list the ones you want to keep:
 
 ```ts
-import { abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { liveBuffer } from 'moqtail/player'
 import type { MOQtailVideoElement } from 'moqtail/player/component'
 
 const video = document.createElement('moqtail-video') as MOQtailVideoElement

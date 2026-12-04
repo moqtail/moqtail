@@ -7,9 +7,12 @@ import path from 'path'
 
 export default defineConfig({
   resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
-    },
+    // plugin-abr from source, on the same moqtail sources as the tests
+    alias: [
+      { find: '@', replacement: path.resolve(__dirname, './src') },
+      { find: '@moqtail/plugin-abr', replacement: path.resolve(__dirname, '../plugin-abr/src') },
+      { find: /^moqtail\/(.+)$/, replacement: path.resolve(__dirname, './src/$1') },
+    ],
   },
   test: {
     provide: { preferWorker: process.env['PREFER_WORKER'] !== 'false' },

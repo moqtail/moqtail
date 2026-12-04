@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { definePlugin } from '@/player/plugin'
+import { definePlugin } from 'moqtail/player'
 import { MlAbrController, TICK_MS, type Decision } from './controller'
 import { BUNDLED_MODEL } from './model'
 import { Policy, type ModelBlob } from './policy'
@@ -41,8 +41,8 @@ let bundled: Promise<Policy> | undefined
  * An ABR controller driven by a small neural network, for live streams. Priority `Infinity`, so any
  * other active ABR plugin wins over it.
  */
-export const abr = definePlugin({
-  name: 'abr',
+export const mlAbr = definePlugin({
+  name: 'ml-abr',
   priority: Infinity,
   init: ({ tickMs = TICK_MS, model, onDecision }: MlAbrConfig = {}) => {
     if (!(tickMs > 0 && tickMs < Infinity)) throw new TypeError('tickMs must be a positive number')

@@ -1,0 +1,67 @@
+{
+  "name": "@moqtail/plugin-abr",
+  "version": "0.17.0",
+  "description": "Adaptive bitrate controllers for the MOQtail player",
+  "type": "module",
+  "sideEffects": false,
+  "license": "Apache-2.0",
+  "keywords": [
+    "moqtail",
+    "moq",
+    "abr",
+    "player"
+  ],
+  "homepage": "https://moqtail.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/moqtail/moqtail.git",
+    "directory": "libs/plugin-abr"
+  },
+  "bugs": {
+    "url": "https://github.com/moqtail/moqtail/issues"
+  },
+  "author": {
+    "name": "Streaming University",
+    "email": "info@moqtail.dev",
+    "url": "https://moqtail.dev"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist"
+  ],
+  "main": "dist/index.mjs",
+  "types": "dist/index.d.mts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    },
+    "./*": {
+      "types": "./dist/controllers/*.d.mts",
+      "default": "./dist/controllers/*.mjs"
+    }
+  },
+  "scripts": {
+    "transpile": "tsdown",
+    "build": "tsc --noEmit && npm run transpile",
+    "test": "vitest",
+    "format": "prettier --check .",
+    "docs": "typedoc"
+  },
+  "devDependencies": {
+    "@tsconfig/strictest": "^2.0.8",
+    "moqtail": "^0.17.0",
+    "tsdown": "^0.23.7",
+    "tslib": "^2.9.1",
+    "typedoc": "^0.28.20",
+    "typedoc-plugin-markdown": "^4.14.1",
+    "typedoc-vitepress-theme": "^1.1.4",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.0"
+  },
+  "peerDependencies": {
+    "moqtail": "^0.17.0"
+  }
+}

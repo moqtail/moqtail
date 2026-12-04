@@ -21,7 +21,8 @@
 
 import { Attributes } from 'custom-media-element'
 import { afterEach, beforeAll } from 'vitest'
-import { abr, MlAbrController, ssts, SstsSource, type MOQtailPlayerOptions } from '@/player'
+import { abr, MlAbrController } from '@moqtail/plugin-abr'
+import { ssts, SstsSource, type MOQtailPlayerOptions } from '@/player'
 import { CatalogElement } from '@/player/elements/catalog/element'
 import { LiveBufferController } from '@/player/plugins/buffer/live'
 import { MOQtailVideoElement, defineMOQtailVideo } from '@/player/component'

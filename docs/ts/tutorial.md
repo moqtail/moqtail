@@ -25,7 +25,8 @@ In `index.html`, replace `<div id="app"></div>` with a `<video>`. Then replace e
 ```
 
 ```ts [src/main.ts]
-import { MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
 const video = document.querySelector('video')!
 
@@ -40,7 +41,7 @@ player.start()
 
 `source()` takes the MSF URL to play and `sink()` the element to play it on. `start()` connects to the relay, reads the catalog, and starts playback.
 
-`MOQtailPlayer` installs no plugins by itself. `liveBuffer()` keeps playback close to the live edge, and `abr()` switches renditions as your bandwidth changes. They are the two plugins `<moqtail-video>` installs for you.
+`MOQtailPlayer` installs no plugins by itself. `liveBuffer()` keeps playback close to the live edge, and `abr()`, from `@moqtail/plugin-abr`, switches renditions as your bandwidth changes. They are the two plugins `<moqtail-video>` installs for you.
 
 Run `npm run dev` and open the address Vite prints. The live stream plays as in the quickstart, without controls. It is muted, so the browser lets it start without a click.
 
@@ -60,7 +61,8 @@ Replace both files with this version. The highlighted lines are new:
 ```
 
 ```ts [src/main.ts] {4-5,11-16,18-19}
-import { MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
 const video = document.querySelector('video')!
 const stateText = document.querySelector('#state')!
@@ -103,7 +105,8 @@ Add a button next to the state, and change its label with the state:
 ```
 
 ```ts [src/main.ts] {5,14,20-23}
-import { MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
 const video = document.querySelector('video')!
 const stateText = document.querySelector('#state')!
@@ -179,7 +182,8 @@ Replace both files with this version of step 3. It has a `<canvas>` in place of 
 ```
 
 ```ts [src/main.ts] {3,9-10}
-import { MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
 const canvas = document.querySelector('canvas')!
 const stateText = document.querySelector('#state')!

@@ -14,15 +14,20 @@
  * limitations under the License.
  */
 
-import type { MediaSinkElement, MediaSourceElement, Rendition } from '@/player/element/interfaces'
-import { rangeAt } from '@/player/elements/mse/gaps'
-import { eachClient, followData } from '@/player/follow'
-import { parseMsfUrl } from '@/player/msf_url'
-import type { MOQtailPlayer } from '@/player/player'
-import type { AbrController } from '@/player/plugin'
-import type { PlayerState } from '@/player/state'
-import { FullTrackName } from '@/model/data/full_track_name'
-import { logger } from '@/util'
+import { FullTrackName } from 'moqtail/model'
+import {
+  eachClient,
+  followData,
+  parseMsfUrl,
+  rangeAt,
+  type AbrController,
+  type MediaSinkElement,
+  type MediaSourceElement,
+  type MOQtailPlayer,
+  type PlayerState,
+  type Rendition,
+} from 'moqtail/player'
+import { logger } from 'moqtail/util'
 import {
   Action,
   climbTarget,

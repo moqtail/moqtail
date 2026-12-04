@@ -15,6 +15,7 @@
  */
 
 import { globSync, readFileSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { defineConfig, Rolldown } from 'tsdown'
 
@@ -57,11 +58,23 @@ const ENTRIES: Import[] = [
   { name: 'defineMOQtailVideo', from: 'moqtail/player/component' },
 ]
 
-/** Every plugin, from `moqtail/player`, and every bundled element, from its own entry point. */
+/** `@moqtail/plugin-abr`'s sources, which `bundle()` reads so the sizes don't wait for its own build. */
+const PLUGIN_ABR = path.resolve('../plugin-abr/src')
+
+/** Every plugin, from `moqtail/player` and `@moqtail/plugin-abr`, and every bundled element, from its own entry point. */
 const ADDITIONS: Import[] = [
   ...globSync('src/player/plugins/*/index.ts')
     .sort()
     .flatMap((file) => exportsOf(file, 'definePlugin').map((name) => ({ name, from: 'moqtail/player' }))),
+  { name: 'abr', from: '@moqtail/plugin-abr' },
+  ...globSync(`${PLUGIN_ABR}/*/index.ts`)
+    .sort()
+    .flatMap((file) =>
+      exportsOf(file, 'definePlugin').map((name) => ({
+        name,
+        from: `@moqtail/plugin-abr/${file.split('/').at(-2)}`,
+      })),
+    ),
   ...LAZY_ELEMENTS.flatMap((element) =>
     exportsOf(`src/player/elements/${element}/index.ts`, 'defineElement').map((name) => ({
       name,
@@ -146,6 +159,8 @@ async function bundle(imports: Import[]): Promise<Chunk[]> {
     write: false,
     output: { minify: true },
     logLevel: 'silent',
+    resolve: { alias: { '@moqtail/plugin-abr': PLUGIN_ABR } },
+    transform: { define: { 'import.meta.vitest': 'undefined' } },
     plugins: [
       {
         name: 'app',

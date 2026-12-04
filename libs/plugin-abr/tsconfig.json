@@ -1,0 +1,20 @@
+{
+  "extends": ["@tsconfig/strictest/tsconfig"],
+  "compilerOptions": {
+    "rootDir": ".",
+    "declaration": false,
+    "noUnusedLocals": false,
+    "moduleResolution": "bundler",
+    "experimentalDecorators": true,
+    "allowSyntheticDefaultImports": true,
+    "importHelpers": true,
+    "target": "es2022",
+    "module": "esnext",
+    "lib": ["es2024", "dom", "webworker"],
+    "skipLibCheck": true,
+    "skipDefaultLibCheck": true,
+    "checkJs": false,
+    "types": ["vitest/importMeta"]
+  },
+  "exclude": ["node_modules", "dist"]
+}

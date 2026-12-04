@@ -1,7 +1,6 @@
 {
   "extends": ["@tsconfig/strictest/tsconfig"],
   "compilerOptions": {
-    "rootDir": ".",
     "declaration": false,
     "noUnusedLocals": false,
     "moduleResolution": "bundler",
@@ -17,7 +16,10 @@
     "types": ["vitest/importMeta"],
     "paths": {
       "@": ["./src"],
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "moqtail/*": ["./src/*"],
+      "@moqtail/plugin-abr": ["../plugin-abr/src"],
+      "@moqtail/plugin-abr/*": ["../plugin-abr/src/*"]
     }
   },
   "exclude": ["node_modules", "dist"]

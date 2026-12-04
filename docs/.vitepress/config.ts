@@ -16,8 +16,8 @@
 
 import { defineConfig, type DefaultTheme } from 'vitepress'
 import llmstxt, { copyOrDownloadAsMarkdownButtons } from 'vitepress-plugin-llms'
-import apiSidebar from '../ts/api/typedoc-sidebar.json'
-import abrApiSidebar from '../ts/api/plugin-abr/typedoc-sidebar.json'
+import apiSidebar from '../ts/api/typedoc-sidebar.json' with { type: 'json' }
+import abrApiSidebar from '../ts/api/plugin-abr/typedoc-sidebar.json' with { type: 'json' }
 
 const site = 'https://docs.moqtail.dev'
 const repo = 'https://github.com/moqtail/moqtail'

@@ -1,16 +1,34 @@
-# ABR controller
+# @moqtail/plugin-abr
 
-`abr()` is the player's default ABR plugin. It picks the video rendition for live streams. Every
-tick (500 ms by default) a small neural network chooses one of four actions: **Down**, **Stay**,
-**Up** or **Probe**. Hand-written rules decide which of those actions are allowed on that tick.
+ABR controllers for the MOQtail player. Each picks the video rendition of live streams.
+
+| Entry                    | Exports                                                           |
+| ------------------------ | ----------------------------------------------------------------- |
+| `@moqtail/plugin-abr`    | every controller below, and `abr()`: the default, `mlAbr()` today |
+| `@moqtail/plugin-abr/ml` | `mlAbr()` and `MlAbrController`, the neural network controller    |
 
 ```ts
-import { MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
-new MOQtailPlayer({ plugins: [liveBuffer(), abr({ onDecision: (d) => console.log(d.action, d.observation) })] })
+new MOQtailPlayer({ plugins: [liveBuffer(), abr()] })
 ```
 
-`abr({ tickMs, model, onDecision })`: `tickMs` is the decision interval, which the bundled model
+`moqtail` is a peer dependency. `<moqtail-video>` installs `abr()` unless its `config.plugins` is set.
+
+## ML controller (`src/ml`)
+
+Every tick (500 ms by default) a small neural network chooses one of four actions: **Down**,
+**Stay**, **Up** or **Probe**. Hand-written rules decide which of those actions are allowed on that
+tick.
+
+```ts
+import { mlAbr } from '@moqtail/plugin-abr/ml'
+
+new MOQtailPlayer({ plugins: [liveBuffer(), mlAbr({ onDecision: (d) => console.log(d.action, d.observation) })] })
+```
+
+`mlAbr({ tickMs, model, onDecision })`: `tickMs` is the decision interval, which the bundled model
 was trained at 500 ms. `model` is a `ModelBlob` that replaces the bundled one. `onDecision` gets
 every `Decision`, with the observation, the features and the action.
 
@@ -19,7 +37,7 @@ source doesn't switch by itself (an `ssts()` source does) and has no rendition p
 also does nothing while the viewer has paused, or when fewer than two renditions are selected or a
 bitrate is unknown.
 
-## A tick
+### A tick
 
 ```text
 data events, player state, sink buffer
@@ -56,7 +74,7 @@ data events, player state, sink buffer
    link, only as odds. For the first 2 s of live video the controller stays put unless playback
    stalls, because startup reads as congestion.
 
-## Probing
+### Probing
 
 Live delivery is paced by the publisher, so it never shows capacity above the current bitrate.
 To measure headroom, a probe FETCHes objects of a recently received group again, at priority 200
@@ -69,7 +87,7 @@ Estimates age only while the controller is free to act, and stay evidence for 10
 starvation while the estimate is above the playing bitrate contradicts it, and the estimates are
 dropped.
 
-## The model
+### The model
 
 `policy.ts` decodes a few hundred bytes of base64: a header that carries `FEATURES_VERSION` and a
 hash of the feature names, then int4 weights with f16 scales per layer, optionally deflate-raw

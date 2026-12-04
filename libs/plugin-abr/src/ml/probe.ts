@@ -20,10 +20,8 @@
  * below live priority, and measures everything that arrives meanwhile.
  */
 
-import type { MOQtailClient } from '@/client/client'
-import { GroupOrder, LocationFilterType } from '@/model/constants'
-import type { FullTrackName } from '@/model/data/full_track_name'
-import { locationFilter } from '@/model/parameters'
+import type { MOQtailClient } from 'moqtail/client'
+import { GroupOrder, LocationFilterType, locationFilter, type FullTrackName } from 'moqtail/model'
 import { CONFIRMING, UP_EVIDENCE, type Observation } from './features'
 
 /** An object that arrived whole. */

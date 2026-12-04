@@ -14,6 +14,12 @@ npm install moqtail
 
 The package is ESM only, with no CommonJS build, so load it with `import`. It ships its TypeScript types.
 
+The player's ABR controllers are in `@moqtail/plugin-abr`, a peer dependency of `moqtail`. npm and pnpm install it with `moqtail`. With Yarn, install it yourself:
+
+```sh
+yarn add @moqtail/plugin-abr
+```
+
 If you use `<moqtail-video>`, also install its two optional peer dependencies:
 
 ```sh

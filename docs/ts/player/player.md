@@ -7,7 +7,8 @@ description: Build a MOQtailPlayer, sink it to a <video> or a <canvas>, start it
 Use `MOQtailPlayer` when `<moqtail-video>` doesn't give you enough control: to play on a `<canvas>`, choose your own plugins, add your own elements, or follow the player's states and events from the start. The [tutorial](/ts/tutorial) builds a page with it step by step.
 
 ```ts
-import { MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
 const video = document.querySelector('video')!
 const player = new MOQtailPlayer({ plugins: [liveBuffer(), abr()] })
@@ -33,7 +34,7 @@ The constructor takes [`MOQtailPlayerOptions`](/ts/api/player/interfaces/MOQtail
 | `worker`            | the package's worker script | Starts the worker from your own script                                                               |
 | `client`            | —                           | `setupOptions`, `transportOptions` and `reconnectAttempts` (default 5) of the session                |
 
-The player installs no plugins by itself. List `liveBuffer()` to hold the live latency and `abr()` to switch renditions, the two plugins `<moqtail-video>` installs.
+The player installs no plugins by itself. List `liveBuffer()` to hold the live latency and `abr()` from `@moqtail/plugin-abr` to switch renditions, the two plugins `<moqtail-video>` installs.
 
 Every player on a page shares one session with the relay. While it is open, a player for another relay, or with other `client` options or plugins that add other SETUP parameters, throws `UNSUPPORTED_ORIGIN` from `source()`. [How the player works](/guide/concepts/player#one-session-per-page) explains why.
 

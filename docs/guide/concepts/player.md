@@ -108,9 +108,9 @@ Two controllers act on live streams while they play. The player attaches them on
 
 The **buffer controller** holds the latency. The built-in `liveBuffer()` reads the target from the catalog's `targetLatency` or `buffers`, or uses its own (1 second by default). It measures latency against wallclock time when the timeline has it, and by the forward buffer otherwise. It speeds playback up a little when behind, slows it down when ahead or close to a stall, and jumps when the buffer is far past its goal. See [Tune live latency](/ts/player/latency).
 
-The **ABR controller** picks the video rendition. The built-in `abr()` decides every 500 ms with a small neural network whether to step down, stay, step up or probe. To probe, it fetches recently received objects again at priority 200, below live media, to see whether the link has room for the next rendition. The player detaches it while a source switches by itself, as SSTS sources do, and while you have picked a rendition by hand. See [Adaptive bitrate](/ts/player/abr).
+The **ABR controller** picks the video rendition. `abr()`, from the `@moqtail/plugin-abr` package, is the default controller. Today it decides every 500 ms with a small neural network whether to step down, stay, step up or probe. To probe, it fetches recently received objects again at priority 200, below live media, to see whether the link has room for the next rendition. The player detaches it while a source switches by itself, as SSTS sources do, and while you have picked a rendition by hand. See [Adaptive bitrate](/ts/player/abr).
 
-Only the first active buffer controller and the first active ABR controller are used. `liveBuffer()` and `abr()` have priority `Infinity`, so any other buffer or ABR controller wins over them. `MOQtailPlayer` installs no plugins, so it has no controllers until you list them. `<moqtail-video>` installs both, unless its `config.plugins` lists others.
+Only the first active buffer controller and the first active ABR controller are used. `liveBuffer()` and the plugins of `@moqtail/plugin-abr` have priority `Infinity`, so any other buffer or ABR controller wins over them. `MOQtailPlayer` installs no plugins, so it has no controllers until you list them. `<moqtail-video>` installs both, unless its `config.plugins` lists others.
 
 ## Plugins and features
 
@@ -120,7 +120,7 @@ A plugin bundles features with the SETUP parameters they need, so a protocol ext
 - `switch-source`: a source that wraps the source of each media switching set it accepts;
 - `buffer-controller` and `abr-controller`: the controllers above.
 
-`ssts()`, `liveBuffer()` and `abr()` are the built-in plugins. [Write plugins and elements](/ts/player/plugins) shows how to write one.
+`ssts()` and `liveBuffer()` are the built-in plugins, and `@moqtail/plugin-abr` holds the ABR controllers. [Write plugins and elements](/ts/player/plugins) shows how to write one.
 
 ## Interfaces elements provide
 

@@ -22,7 +22,7 @@ It runs in Chrome and Safari 26.4+ (WebTransport). It follows the latest MOQT in
 
 ## `<moqtail-video>`
 
-A `<video>` that takes a `moqt://` URL and installs the default buffer (`liveBuffer()`) and ABR (`abr()`) plugins.
+A `<video>` that takes a `moqt://` URL and installs the default buffer (`liveBuffer()`) and ABR (`abr()` from `@moqtail/plugin-abr`) plugins.
 
 ```ts
 import { defineMOQtailVideo } from 'moqtail/player/component'

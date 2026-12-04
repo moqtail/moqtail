@@ -26,7 +26,7 @@ What the app loads before it runs, with the client and everything the import nee
   </tbody>
 </table>
 
-`defineMOQtailVideo` includes the `liveBuffer()` and `abr()` plugins, which `<moqtail-video>` installs.
+`defineMOQtailVideo` includes the `liveBuffer()` plugin and `abr()` from `@moqtail/plugin-abr`, which `<moqtail-video>` installs.
 
 ## Loaded on first use
 
@@ -43,7 +43,7 @@ Chunks `MOQtailPlayer` fetches when a stream first needs them: `mse` for a `<vid
 
 ## Added to `MOQtailPlayer`
 
-What each import adds to the app's initial download. An element imported from `moqtail/player/elements/*` is no longer fetched on first use.
+What each import adds to the app's initial download, including the plugins of `@moqtail/plugin-abr`. An element imported from `moqtail/player/elements/*` is no longer fetched on first use.
 
 <table>
   <thead><tr><th>Import</th><th>From</th><th>Adds, gzipped</th></tr></thead>

@@ -58,7 +58,8 @@ Both take finite values of 0 or more. Lower `preroll` together with `stallThresh
 With `MOQtailPlayer`, list `liveBuffer()` in `plugins`:
 
 ```ts
-import { MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
 const video = document.querySelector('video')!
 const player = new MOQtailPlayer({
@@ -73,7 +74,8 @@ await player.start()
 With `<moqtail-video>`, set `config.plugins` before `src`. The element reads `config` each time it loads a source, and changing it later doesn't restart playback. Your list replaces the default plugins, so list `abr()` too to keep adaptive bitrate:
 
 ```ts
-import { abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { liveBuffer } from 'moqtail/player'
 import { defineMOQtailVideo, type MOQtailVideoElement } from 'moqtail/player/component'
 
 defineMOQtailVideo()
@@ -88,7 +90,8 @@ video.src = 'moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog'
 The canvas sink plays live LOC tracks, decoded with WebCodecs. This setup holds about 250 ms:
 
 ```ts
-import { MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
 const canvas = document.querySelector('canvas')!
 const player = new MOQtailPlayer({
@@ -112,7 +115,8 @@ Video starts at once. Audio waits for a user gesture on the page, such as a clic
 For fewer stalls and fewer visible rate changes, hold more latency:
 
 ```ts
-import { MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
 const video = document.querySelector('video')!
 const player = new MOQtailPlayer({

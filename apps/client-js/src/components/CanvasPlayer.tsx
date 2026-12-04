@@ -15,7 +15,8 @@
  */
 
 import { useEffect, useRef } from 'preact/hooks';
-import { abr, liveBuffer, MOQtailPlayer, ssts } from 'moqtail/player';
+import { abr } from '@moqtail/plugin-abr';
+import { liveBuffer, MOQtailPlayer, ssts } from 'moqtail/player';
 import type { Features } from '@/types';
 
 /** The live buffer below the 0.5 s defaults, so they don't floor the 0.25 s target. */

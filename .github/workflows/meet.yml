@@ -7,6 +7,7 @@ on:
     paths:
       - apps/meet/**
       - libs/moqtail-ts/**
+      - libs/plugin-abr/**
       - .github/workflows/meet.yml
   workflow_dispatch:
 

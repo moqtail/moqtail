@@ -12,6 +12,8 @@ on:
       - package-lock.json
       - libs/moqtail-ts/src/**
       - libs/moqtail-ts/typedoc*
+      - libs/plugin-abr/src/**
+      - libs/plugin-abr/typedoc*
       - apps/relay/relay.example.yaml
   workflow_dispatch:
 

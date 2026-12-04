@@ -30,8 +30,10 @@ export const Cmaf = defineElement({
   capabilities: [cmafCapabilities('out', 'video'), cmafCapabilities('out', 'audio')],
   provides: [MEDIA_SOURCE],
   probe: probeCmaf,
-  init: async (context, options?: MediaSourceOptions) =>
-    new CmafSource(context, options ?? {}, await planSource(context, options, 'cmaf')),
+  init: async (context, options: MediaSourceOptions = {}) => {
+    const plan = await planSource(context, options, 'cmaf')
+    return new CmafSource(context, options, plan)
+  },
 })
 
 /**
@@ -51,6 +53,7 @@ if (import.meta.vitest) {
 
   test('probeCmaf: unencrypted CMAF video or audio, whatever the codec', () => {
     const video = { packaging: 'cmaf', role: 'video', codec: 'avc1.64001f' }
+
     for (const track of [
       video,
       { ...video, role: 'audio', codec: 'mp4a.40.2' },
@@ -58,6 +61,7 @@ if (import.meta.vitest) {
     ]) {
       expect(probeCmaf(track)).toBe(true)
     }
+
     for (const other of [
       { ...video, packaging: 'loc' },
       { ...video, role: 'subtitle' },

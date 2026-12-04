@@ -38,11 +38,12 @@ function keyValues(s: string): Record<string, string> {
     const key = pair.slice(0, at)
     if (at > 0 && !Object.hasOwn(record, key)) record[key] = pair.slice(at + 1)
   }
+
   return record
 }
 
 // Keys each packaging defines for packagingMetadata (MSF 5.2.5); others are ignored
-const PACKAGING_METADATA_KEYS: Record<string, readonly string[]> = { loc: ['streamMapping'] }
+const PACKAGING_METADATA_KEYS: Record<string, readonly string[]> = { loc: ['streamMapping'], locmaf: ['version'] }
 
 const definedKeys = (packaging: string, record: Record<string, string>) =>
   Object.fromEntries(Object.entries(record).filter(([key]) => PACKAGING_METADATA_KEYS[packaging]?.includes(key)))
@@ -96,7 +97,7 @@ const TrackFields = v.looseObject({
   codec: v.optional(v.string()),
   mimeType: v.optional(v.string()),
   framerate: v.optional(v.number()),
-  timescale: v.optional(v.number()),
+  timescale: v.optional(v.pipe(int, v.minValue(1))),
   bitrate: v.optional(v.number()),
   avgBitrate: v.optional(v.number()),
   maxGopDuration: v.optional(v.number()),
@@ -245,6 +246,7 @@ if (import.meta.vitest) {
         packagingMetadata: 'streamMapping=object;streamMapping=group;bad;x=1',
         template: [0, 2002, [0, 0], [1, 0], 1759924158381, 2002],
       })
+
       expect(output['custom']).toEqual({ a: 1 })
       expect(output.namespace).toBe(namespace)
       expect(output.nameBytes).toEqual(new TextEncoder().encode('v'))
@@ -257,9 +259,13 @@ if (import.meta.vitest) {
         startWallclock: 1759924158381,
         deltaWallclock: 2002,
       })
+
       const other = v.parse(TrackSchema, { ...video, packaging: 'cmaf', namespace: 'a/b', packagingMetadata: 'x=1' })
       expect(other.namespace.fields.map((f) => f.toUtf8())).toEqual(['a', 'b'])
       expect(other.packagingMetadata).toEqual({})
+
+      const locmaf = v.parse(TrackSchema, { ...video, packaging: 'locmaf', packagingMetadata: 'version=0.4;x=1' })
+      expect(locmaf.packagingMetadata).toEqual({ version: '0.4' })
     })
 
     test('requires the MSF 5.2.4.1 fields per (packaging, role)', () => {

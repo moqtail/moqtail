@@ -18,14 +18,21 @@
 
 import type { MOQtailClient } from '@/client/client'
 import { Tuple, TupleField } from '@/model/common/tuple'
-import type { MoqtObject } from '@/model/data/object'
 import { Emitter } from '@/util/emitter'
 import { SinkElement, SourceElement, TransformElement } from '@/player/element/base'
 import { Chain, type ChainHost } from '@/player/element/chain'
 import type { ElementContext } from '@/player/element/context'
-import { CapabilityCode, defineElement, type Capabilities, type Identifiers } from '@/player/element/define'
+import {
+  CapabilityCode,
+  defineElement,
+  type CapabilityBundles,
+  type Capabilities,
+  type Identifiers,
+} from '@/player/element/define'
 import { ABR, MEDIA_SINK, MEDIA_SOURCE, type CatalogTrack, type MediaSinkElement } from '@/player/element/interfaces'
-import type { Pad, PadItem, PadOutput, PadSignal } from '@/player/element/pad'
+import type { Packet, Pad, PadItem, PadOutput, PadSignal } from '@/player/element/pad'
+import { convertedCapabilities } from '@/player/element/negotiation'
+import type { PlayerWorker } from '@/player/element/worker/player_worker'
 import type { PlayerEvents } from '@/player/player'
 import { definePlugin, type AbrController, type BufferController } from '@/player/plugin'
 import { timeRanges } from './media'
@@ -34,7 +41,7 @@ export const VIDEO_CMAF: Capabilities = [
   { direction: 'out', code: CapabilityCode.ROLE, value: 'video' },
   { direction: 'out', code: CapabilityCode.PACKAGING, value: 'cmaf' },
 ]
-const ACCEPT_CMAF = [[{ direction: 'in' as const, code: CapabilityCode.PACKAGING, value: 'cmaf' }]]
+const ACCEPT_CMAF = accepting('cmaf')
 
 /** A source driven by the test: it adds pads, writes items, and reports `nomorepads`. */
 export class TestSource extends SourceElement {
@@ -67,13 +74,15 @@ export function testSource(
     media?: boolean
     /** Lists `ABR` too, with `media`. */
     abr?: boolean
+    /** Declares `out` bundles making video and audio pads of this packaging. */
+    packaging?: string
     script?: (source: TestSource, options: Record<string, any> | undefined) => void | Promise<void>
   } = {},
 ) {
   return defineElement({
     type: 'source',
     name: options.name ?? 'test-source',
-    capabilities: [],
+    capabilities: options.packaging ? making(options.packaging) : [],
     ...(options.priority !== undefined && { priority: options.priority }),
     ...(options.media && { provides: (options.abr ? [MEDIA_SOURCE, ABR] : [MEDIA_SOURCE]) as unknown as [] }),
     probe: options.probe ?? (() => true),
@@ -100,10 +109,12 @@ export class CollectingSink extends SinkElement {
     this.on('nomorepads', () => this.emit('ready'))
     this.on('padadded', (pad) => {
       this.log.set(pad, [])
+
       pad.onEvent((event) => {
         this.log.get(pad)?.push({ type: 'event', event })
         return true
       })
+
       pad.onSignal((signal) => {
         this.signals.push(signal)
         return this.consumeSignals
@@ -127,11 +138,13 @@ export class CollectingSink extends SinkElement {
 }
 
 /** A sink definition accepting CMAF; `media` makes it a media sink for `NO_MEDIA_SINK` checks. */
-export function collectingSink(options: { media?: boolean; setup?: (sink: CollectingSink) => void } = {}) {
+export function collectingSink(
+  options: { media?: boolean; packaging?: string; setup?: (sink: CollectingSink) => void } = {},
+) {
   return defineElement({
     type: 'sink',
     name: 'collecting-sink',
-    capabilities: ACCEPT_CMAF,
+    capabilities: options.packaging ? accepting(options.packaging) : ACCEPT_CMAF,
     // Pretends to be a media sink: only the runtime's NO_MEDIA_SINK check reads `provides` here
     ...(options.media && { provides: [MEDIA_SINK] as unknown as [] }),
     async init(context) {
@@ -151,6 +164,7 @@ export class FakeMediaSink extends CollectingSink implements MediaSinkElement {
   seeking = false
   ended = false
   playbackRate = 1
+  preciseRate = true
   liveEdgeStart = NaN
   dvrRange = undefined
   /** Replace to make `play()` reject, e.g. with a `NotAllowedError`. */
@@ -193,19 +207,26 @@ export const fakeMediaSink = defineElement({
   init: async (context) => new FakeMediaSink(context),
 })
 
-/** Pass-through: one source pad per sink pad. */
+/** Passes items through, one source pad per sink pad, with the capabilities its definition converts them to. */
 export class TestTransform extends TransformElement {
   readonly #outputs = new Map<Pad, Pad>()
 
   constructor(context: ElementContext) {
     super(context)
     this.on('padadded', (pad) => {
-      if (pad.direction === 'sink') this.#outputs.set(pad, this.createPad('src', pad.capabilities))
+      if (pad.direction !== 'sink') return
+      const capabilities = convertedCapabilities(this.definition.capabilities, pad.capabilities)
+      this.#outputs.set(pad, this.createPad('src', capabilities ?? pad.capabilities))
     })
   }
 
+  /** Signal the element was created with; aborted on destroy. */
+  get signal(): AbortSignal {
+    return this.context.signal
+  }
+
   negotiate(pad: Pad): boolean {
-    return pad.capabilities.some((c) => c.code === CapabilityCode.PACKAGING)
+    return this.matchesCapabilities(pad)
   }
 
   async receive(pad: Pad, item: PadItem): Promise<void> {
@@ -213,20 +234,42 @@ export class TestTransform extends TransformElement {
   }
 }
 
+/** A transform definition taking `takes` pads and making `makes` pads of the same role, like `webcodecs`. */
+export function testTransform(
+  options: { name?: string; takes?: string; makes?: string; setup?: (transform: TestTransform) => void } = {},
+) {
+  const takes = options.takes ?? 'cmaf'
+  return defineElement({
+    type: 'transform',
+    name: options.name ?? 'test-transform',
+    capabilities: [
+      ...accepting(takes),
+      [{ direction: 'out', code: CapabilityCode.PACKAGING, value: options.makes ?? takes }],
+    ],
+    async init(context) {
+      const transform = new TestTransform(context)
+      options.setup?.(transform)
+      return transform
+    },
+  })
+}
+
 const fakePlayer = () => Object.assign(new Emitter<PlayerEvents>(), { options: {}, bufferController: undefined })
 
-/** A context for elements built outside a chain (transforms given to `addTransform`). */
+/** A context for elements built outside a chain. */
 export function detachedContext(): ElementContext {
   return {
     player: fakePlayer(),
     client: {} as MOQtailClient,
     signal: new AbortController().signal,
     tracks: [],
+    fail() {},
     attach() {},
     load: () => Promise.reject(new Error('detached')),
     release: async () => {},
     probe: () => undefined,
     switchSource: () => undefined,
+    cost: async () => 0,
   }
 }
 
@@ -235,17 +278,23 @@ export function testChain(
   definitions: ChainHost['definitions'] = () => [],
   client: () => unknown = () => ({}),
   switchSources: ChainHost['switchSources'] = () => [],
+  transformDefinitions: ChainHost['transformDefinitions'] = () => [],
+  worker?: PlayerWorker,
 ) {
   const warnings: Error[] = []
   const failures: Error[] = []
+
   const chain = new Chain({
     player: fakePlayer(),
     client: () => client() as MOQtailClient,
     definitions,
     switchSources,
+    transformDefinitions,
+    worker: () => worker,
     warn: (e) => warnings.push(e),
     fail: (e) => failures.push(e),
   })
+
   return { chain, warnings, failures }
 }
 
@@ -267,8 +316,8 @@ export async function settle(): Promise<void> {
   for (let i = 0; i < 5; i++) await flush()
 }
 
-/** A packet whose object is only a marker; the runtime never looks inside. */
-export const packet = (n: number): PadItem => ({ type: 'packet', object: { n } as unknown as MoqtObject })
+/** A packet that is only a marker; the runtime never looks inside. */
+export const packet = (n: number): PadItem => ({ type: 'packet', packet: { n } as unknown as Packet })
 
 /** A catalog track in namespace `ns`. */
 export function track(name: string, ns = 'ns'): CatalogTrack {
@@ -281,6 +330,7 @@ export async function connected(setup?: (sink: CollectingSink) => void) {
   let source: TestSource | undefined
   let sink: CollectingSink | undefined
   const { chain, warnings, failures } = testChain()
+
   chain.addSource(
     testSource({
       script: (s) => {
@@ -291,6 +341,7 @@ export async function connected(setup?: (sink: CollectingSink) => void) {
     }),
     {},
   )
+
   chain.addSink(
     collectingSink({
       setup: (k) => {
@@ -299,6 +350,18 @@ export async function connected(setup?: (sink: CollectingSink) => void) {
       },
     }),
   )
+
   await chain.init(new AbortController().signal)
   return { chain, warnings, failures, source: source!, sink: sink!, pad: source!.pads[0]! }
+}
+
+function accepting(packaging: string): CapabilityBundles {
+  return [[{ direction: 'in', code: CapabilityCode.PACKAGING, value: packaging }]]
+}
+
+function making(packaging: string): CapabilityBundles {
+  return ['video', 'audio'].map((role) => [
+    { direction: 'out', code: CapabilityCode.PACKAGING, value: packaging },
+    { direction: 'out', code: CapabilityCode.ROLE, value: role },
+  ])
 }

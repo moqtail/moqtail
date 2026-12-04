@@ -22,11 +22,11 @@ import { ObjectForwardingPreference, ObjectStatus } from '@/model/data/constant'
 import { FullTrackName } from '@/model/data/full_track_name'
 import { MoqtObject } from '@/model/data/object'
 import { Cmaf } from '@/player/elements/cmaf'
-import type { CmafSource } from '@/player/elements/cmaf/source'
+import type { SwitchingSetSource } from '@/player/element/source/switching_set'
 import type { SubscribeOptions, SubscribeUpdateOptions, SwitchOptions } from '@/client/types'
-import { LocationFilterType } from '@/model/control/constant'
-import { FillParameters } from '@/model/parameter/message/fill_parameters'
-import type { LocationFilter } from '@/model/parameter/message/location_filter'
+import { LocationFilterType } from '@/model/constants'
+import type { LocationFilter } from '@/model/parameters'
+import { CapabilityCode, type SourceElementDefinition } from '@/player/element/define'
 import type { CatalogReader, CatalogTrack, MediaSourceOptions, TimelineReader } from '@/player/element/interfaces'
 import { fragment } from './bmff'
 import { FakeClient, testObject } from './client'
@@ -68,7 +68,7 @@ export function endOfTrack(group: number, object = 0): MoqtObject {
 }
 
 /**
- * A `CmafSource` loaded for `tracks` as the catalog would, over a `FakeClient`, with its
+ * A switching set source, `Cmaf` unless `element` says otherwise, loaded for `tracks` as the catalog would, over a `FakeClient`, with its
  * pad connected to a collecting sink.
  */
 export async function cmafChain(
@@ -79,36 +79,47 @@ export async function cmafChain(
     reconnectAttempts?: number
     respond?: FakeClient['respond']
     ordered?: boolean
-    element?: typeof Cmaf
+    element?: SourceElementDefinition<SwitchingSetSource>
   } = {},
 ) {
   const client = () => {
     const created = new FakeClient()
     created.ordered = options.ordered ?? false
+
     if (options.respond) created.respond = options.respond
     return created
   }
+
   const clients = [client()]
+  const element = options.element ?? Cmaf
+  const packaging = element.capabilities[0]!.find((c) => c.code === CapabilityCode.PACKAGING)!.value
+
   const { chain, failures } = testChain(
     () => [],
     () => clients.at(-1),
   )
+
   if (options.reconnectAttempts)
     Object.assign(chain.host.player.options, { client: { reconnectAttempts: options.reconnectAttempts } })
-  let source!: CmafSource
+
+  let source!: SwitchingSetSource
   let sink!: CollectingSink
+
   chain.addSource(
     testSource({
       script: async (parent) => {
         const { catalog, cmaf = {} } = options
-        source = await parent.ctx.load(options.element ?? Cmaf, { tracks, options: cmaf, ...(catalog && { catalog }) })
+        source = await parent.ctx.load(element, { tracks, options: cmaf, ...(catalog && { catalog }) })
         parent.emit('nomorepads')
       },
     }),
     {},
   )
-  chain.addSink(collectingSink({ setup: (k) => (sink = k) }))
+
+  chain.addSink(collectingSink({ packaging, setup: (k) => (sink = k) }))
+
   await chain.init(new AbortController().signal)
+
   const player = chain.host.player
   return {
     chain,
@@ -127,12 +138,13 @@ export async function cmafChain(
       clients.push(client())
       player.emit('reconnected')
     },
-    /** What the sink received, in short: `props <keys>`, `<group>.<object>`, `gap`, `eos`. */
+    /** What the sink received, in short: `props <keys>`, `<group>.<object>`, `frame`, `gap`, `eos`. */
     trace(): string[] {
       // The first pad's log, kept after the pad is removed
       return (sink.log.values().next().value ?? []).map((item) => {
-        if (item.type === 'packet') return `${item.object.location.group}.${item.object.location.object}`
+        if (item.type === 'packet') return `${item.packet.location.group}.${item.packet.location.object}`
         if (item.type === 'properties') return `props ${Object.keys(item.properties).sort().join(',')}`
+        if (item.type === 'frame') return 'frame'
         if (item.event.type !== 'discontinuity') return item.event.type
         return item.event.failed ? `${item.event.reason} failed` : item.event.reason
       })
@@ -151,19 +163,23 @@ export async function cmafChain(
 /** A request in short: `subscribe v1 next`, `fetch v1 2.0-4`, `update 0 3.0-4.14`, `switch 0 v2 5.0- fill`. */
 function describeCall({ method, args }: { method: string; args: unknown }): string {
   if (method === 'unsubscribe' || method === 'fetchCancel') return `${method} ${args}`
+
   if (method === 'subscribeUpdate') {
     const update = args as SubscribeUpdateOptions
     return `update ${update.subscriptionRequestId} ${describeFilter(update.locationFilter)}`
   }
+
   const options = (method === 'switch' ? (args as SwitchOptions).newSubscribeOptions : args) as SubscribeOptions
-  const fill = options.parameters?.find((p): p is FillParameters => p instanceof FillParameters)
-  const filled = fill && ` fill${fill.parameters.map((f) => ` ${describeFilter(f as LocationFilter)}`).join('')}`
+  const fill = options.parameters?.fillParameters
+  const filled = fill && ` fill${fill.locationFilter ? ` ${describeFilter(fill.locationFilter)}` : ''}`
   const from = method === 'switch' ? ` ${(args as SwitchOptions).switchFromRequestId}` : ''
+
   return `${method}${from} ${requested(options)} ${describeFilter(options.locationFilter)}${filled ?? ''}`
 }
 
 function describeFilter(filter: LocationFilter | undefined): string {
   if (!filter) return 'all'
+
   const { filterType, startGroup: g, startObject: o, endGroup, endObject } = filter
   if (filterType === LocationFilterType.RelativeStart) return g ? `next-${g}` : 'next'
   if (filterType === LocationFilterType.NextObject) return 'nextobject'

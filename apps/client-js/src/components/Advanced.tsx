@@ -22,8 +22,7 @@
 
 import { Fragment, type ComponentChildren, type RefObject } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { ControlMessageType, MessageParameterType } from 'moqtail';
-import type { ControlMessage, DataEvent } from 'moqtail';
+import type { DataEvent, Message } from 'moqtail';
 import type { CatalogElement, MOQtailPlayer, PlayerEvents } from 'moqtail/player';
 import type { MOQtailVideoElement } from 'moqtail/player/component';
 import { followData, followMessages } from '@/lib/data';
@@ -43,7 +42,7 @@ interface MessageLine {
   id: number;
   at: number;
   direction: 'in' | 'out';
-  message: ControlMessage;
+  message: Message;
 }
 
 interface Column {
@@ -438,16 +437,23 @@ function StatusView({ videoRef, player, catalog }: Omit<Props, 'session'>) {
   const video = videoRef.current;
   if (!video || !player)
     return <Empty title="Not connected">Connect to a stream to see its status.</Empty>;
+  // The canvas player's sink, which the element doesn't play; the element's times count from the DVR start
+  const sink = video.player === player ? undefined : player.mediaSink;
+  const media = sink ?? video;
+  const dvr = sink?.dvrRange;
   const rows: [string, string][] = [
     ['State', `${player.state} · ${video.streamType}`],
-    ['Playhead', `${seconds(video.currentTime)} / ${seconds(video.duration)}`],
-    ['Rate', rate(video.playbackRate)],
+    ['Playhead', `${seconds(media.currentTime)} / ${seconds(video.duration)}`],
+    ['Rate', rate(media.playbackRate)],
     ['Ready state', `${video.readyState} (${READY_STATES[video.readyState]})`],
     ['Video', video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : '–'],
-    ['Buffered', ranges(video.buffered)],
-    ['Forward buffer', seconds(forward(video))],
-    ['Seekable', ranges(video.seekable)],
-    ['Live edge start', seconds(video.liveEdgeStart)],
+    ['Buffered', ranges(media.buffered)],
+    ['Forward buffer', seconds(forward(media))],
+    [
+      'Seekable',
+      sink ? (dvr ? `${dvr.start.toFixed(2)}–${dvr.end.toFixed(2)}` : '–') : ranges(video.seekable),
+    ],
+    ['Live edge start', seconds(media.liveEdgeStart)],
   ];
   const tracks = catalog?.tracks ?? [];
   return (
@@ -557,14 +563,14 @@ function describeDataEvent(event: DataEvent): string {
   return `${prefix} END ${event.reason}${code}`;
 }
 
-/** `SubscribeOk` → `SUBSCRIBE_OK`. */
-function messageName(message: ControlMessage): string {
-  const name = ControlMessageType[message.getType()] ?? `0x${message.getType().toString(16)}`;
-  return name.replace(/(?<=[a-z])(?=[A-Z])/g, '_').toUpperCase();
+/** `subscribeOk` → `SUBSCRIBE_OK`. */
+function messageName(message: Message): string {
+  if (message.kind === 'goAway') return 'GOAWAY';
+  return message.kind.replace(/(?<=[a-z])(?=[A-Z])/g, '_').toUpperCase();
 }
 
 /** The request ID and track a message is about, when it carries them. */
-function messageBrief(message: ControlMessage): string {
+function messageBrief(message: Message): string {
   const parts: string[] = [];
   if ('requestId' in message) parts.push(`req ${message.requestId}`);
   if ('fullTrackName' in message) {
@@ -576,21 +582,16 @@ function messageBrief(message: ControlMessage): string {
 
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
-/** A message as JSON-friendly data: bytes as text (or hex), tuples as paths, parameters named. */
-function plain(value: unknown, key?: string): unknown {
+/** A message as JSON-friendly data: bytes as text (or hex), tuples as paths. */
+function plain(value: unknown): unknown {
   if (typeof value === 'bigint')
     return Number.isSafeInteger(Number(value)) ? Number(value) : `${value}`;
   if (value instanceof Uint8Array) return bytes(value);
-  if (Array.isArray(value)) return value.map(v => plain(v, key));
+  if (Array.isArray(value)) return value.map(v => plain(v));
   if (!value || typeof value !== 'object') return value;
   const object = value as Record<string, unknown>;
   if (typeof object.toUtf8Path === 'function') return (object.toUtf8Path as () => string)();
-  const entries = Object.entries(object).map(([k, v]) => [k, plain(v, k)]);
-  // Parameter classes carry their wire type as a static TYPE; other classes reuse the name
-  const type = (value.constructor as { TYPE?: number }).TYPE;
-  if (key === 'parameters' && type !== undefined)
-    entries.unshift(['type', MessageParameterType[type] ?? `0x${type.toString(16)}`]);
-  return Object.fromEntries(entries);
+  return Object.fromEntries(Object.entries(object).map(([k, v]) => [k, plain(v)]));
 }
 
 function bytes(value: Uint8Array): string {
@@ -620,8 +621,7 @@ function rate(value: number): string {
 }
 
 /** How far the playhead is behind the end of the buffered range it's in; `NaN` outside one. */
-function forward(video: HTMLVideoElement): number {
-  const { buffered, currentTime } = video;
+function forward({ buffered, currentTime }: { buffered: TimeRanges; currentTime: number }): number {
   for (let i = 0; i < buffered.length; i++) {
     if (buffered.start(i) <= currentTime && currentTime <= buffered.end(i))
       return buffered.end(i) - currentTime;

@@ -21,13 +21,36 @@
  * bypass connections and reach the peer pad's `onSignal` listeners immediately.
  */
 
+import type { Location } from '@/model/common/location'
+import type { KeyValuePair } from '@/model/common/pair'
 import type { MoqtObject } from '@/model/data/object'
 import type { BaseElement } from './base'
 import type { Capabilities } from './define'
 
+/** @public An object as elements pass it on, without its media. */
+export interface PacketBase {
+  /** The `track` property the pad carries for the object's track. */
+  readonly track: string
+  readonly location: Location
+  /** As received, empty when the object has none. */
+  readonly properties: readonly KeyValuePair[]
+}
+
+/** @public The media of one object, as elements pass it on. */
+export interface Packet extends PacketBase {
+  readonly payload: Uint8Array
+}
+
+/** @public A decoded object. The receiver owns `payload` and closes it. */
+export interface Frame extends PacketBase {
+  readonly payload: VideoFrame | AudioData
+}
+
 /** @public What an element receives on a sink pad. */
 export type PadItem =
-  { type: 'packet'; object: MoqtObject } | { type: 'properties'; properties: Partial<PadProperties> }
+  | { type: 'packet'; packet: Packet }
+  | { type: 'frame'; frame: Frame }
+  | { type: 'properties'; properties: Partial<PadProperties> }
 
 /** @public What an element can write to a source pad. */
 export type PadOutput = PadItem | { type: 'event'; event: PadEvent }
@@ -38,7 +61,15 @@ export interface PadProperties {
   track?: string
   /** Including codec, e.g. `video/mp4; codecs="avc1.64001f"`. */
   mimeType?: string
+  /**
+   * The WebCodecs decoder config of a track without a container, such as LOC (LOC 2.3.2.1, 2.3.3.1).
+   * Its `description` is `initData`.
+   */
+  decoderConfig?: Omit<VideoDecoderConfig, 'description'> | Omit<AudioDecoderConfig, 'description'>
+  /** The track's codec configuration: a CMAF Header, or the LOC VIDEO_CONFIG or AUDIO_CONFIG bytes. */
   initData?: Uint8Array
+  /** Units per second of the track's LOC Timestamps (LOC 2.3.1.2). Absent or `undefined`, they're µs since the Unix epoch. */
+  timescale?: number | undefined
   live?: boolean
   /** Seconds, for VOD `MediaSource.duration`. */
   duration?: number
@@ -60,12 +91,15 @@ export type PadEvent =
 export type PadSignal =
   | { type: 'seek'; mediaTime: number } // upstream
   | { type: 'flush' } // downstream
+  /** Downstream: the seconds of media written to the element upstream and not passed on yet, sent when they change. */
+  | { type: 'held'; seconds: number }
 
 /** @public Items a connection holds before `write()` waits. */
 export const CONNECTION_CAPACITY = 32
 
-/** A transform, a sink, or a source taking a pad of an element it loaded. */
+/** @inline A transform, a sink, or a source taking a pad of an element it loaded. */
 export type Consumer = BaseElement & { receive(pad: Pad, item: PadItem): void | Promise<void> }
+/** @inline */
 type ErrorHandler = (error: unknown, destination: Pad) => void
 
 /** @public One end of a connection between two elements. */
@@ -85,14 +119,26 @@ export class Pad {
     readonly capabilities: Capabilities,
   ) {}
 
-  /** Source pads only. Resolves once every connection has room, await it to apply backpressure. */
+  /**
+   * Source pads only. Resolves once every connection has room, for a frame once each took it: await it to apply backpressure.
+   * A frame goes to the first connection and a clone to each other one, and is closed without any.
+   */
   async write(item: PadOutput): Promise<void> {
     if (this.direction !== 'src') throw new TypeError('write() is only for source pads')
+
     if (this.#routed) {
       await this.#routed
       return this.write(item)
     }
-    await Promise.all(Array.from(this.#connections.values(), (c) => c.push(item)))
+
+    const connections = [...this.#connections.values()]
+
+    if (connections.length === 0) {
+      closeFrame(item)
+      return
+    }
+
+    await Promise.all(connections.map((c, i) => c.push(i === 0 ? item : cloned(item))))
   }
 
   /**
@@ -127,6 +173,7 @@ export class Pad {
   /** @internal Holds writes until the returned function is called, once the pad is routed. */
   holdWrites(): () => void {
     const { promise, resolve } = Promise.withResolvers<void>()
+
     // Registered first, so it clears the hold before the held writes run, keeping their order
     this.#routed = promise.then(() => {
       this.#routed = undefined
@@ -138,9 +185,14 @@ export class Pad {
   connect(element: Consumer, onError: ErrorHandler): void {
     const sink = new Pad('sink', element, this.capabilities)
     element.pads.push(sink)
-    this.#connections.set(sink, new Connection(sink, onError))
+
+    const deliver = (item: PadOutput) =>
+      item.type === 'event' ? sink.deliverEvent(item.event) : element.receive(sink, item)
+
+    this.#connections.set(sink, new Connection(deliver, (error) => onError(error, sink)))
     this.peers.push(sink)
     sink.peers.push(this)
+
     element.emit('padadded', sink)
   }
 
@@ -149,6 +201,7 @@ export class Pad {
     const [source, sink] = this.direction === 'src' ? [this, peer] : [peer, this]
     source.#connections.get(sink)?.close()
     source.#connections.delete(sink)
+
     remove(source.peers, sink)
     remove(sink.peers, source)
   }
@@ -159,6 +212,7 @@ export class Pad {
 
   #deliverSignal(signal: PadSignal): boolean {
     for (const listener of this.#signalListeners) if (listener(signal)) return true
+
     let handled = false
     for (const pad of this.#otherSide()) if (pad.signal(signal)) handled = true
     return handled
@@ -168,6 +222,7 @@ export class Pad {
 export function addPad(element: BaseElement, direction: 'src' | 'sink', capabilities: Capabilities): Pad {
   const pad = new Pad(direction, element, capabilities)
   element.pads.push(pad)
+
   element.emit('padadded', pad)
   return pad
 }
@@ -178,11 +233,28 @@ export function addPad(element: BaseElement, direction: 'src' | 'sink', capabili
  */
 export function removePad(pad: Pad, failed = false): void {
   if (!remove(pad.element.pads, pad)) return
+
   for (const peer of [...pad.peers]) {
     pad.unlink(peer)
     if (pad.direction === 'src') removePad(peer, failed)
   }
+
   pad.element.emit('padremoved', pad, failed)
+}
+
+/** The packet of `object`, carrying `payload`, which may be a rebuilt or decompressed one. */
+export function packetOf(track: string, object: MoqtObject, payload: Uint8Array): Packet {
+  return { track, location: object.location, properties: object.properties ?? [], payload }
+}
+
+export function cloned(item: PadOutput): PadOutput {
+  if (item.type !== 'frame') return item
+  return { type: 'frame', frame: { ...item.frame, payload: item.frame.payload.clone() } }
+}
+
+/** Drops a frame no consumer will receive, since only its receiver would close it. */
+export function closeFrame(item: PadOutput): void {
+  if (item.type === 'frame') item.frame.payload.close()
 }
 
 function remove<T>(list: T[], item: T): boolean {
@@ -191,25 +263,35 @@ function remove<T>(list: T[], item: T): boolean {
   return index !== -1
 }
 
-class Connection {
-  readonly #destination: Pad
-  readonly #onError: ErrorHandler
+export class Connection {
+  readonly #deliver: (item: PadOutput) => void | Promise<void>
+  readonly #onError: (error: unknown) => void
   readonly #queue: PadOutput[] = []
   /** Producers waiting for room, oldest first. */
   readonly #waiting: (() => void)[] = []
+  /** Resolves the write of each queued frame once it's taken. */
+  readonly #taken = new Map<PadOutput, () => void>()
   #wake: (() => void) | undefined
   #closed = false
 
-  constructor(destination: Pad, onError: ErrorHandler) {
-    this.#destination = destination
+  constructor(deliver: (item: PadOutput) => void | Promise<void>, onError: (error: unknown) => void) {
+    this.#deliver = deliver
     this.#onError = onError
     void this.#run()
   }
 
   push(item: PadOutput): Promise<void> {
-    if (this.#closed) return Promise.resolve()
+    if (this.#closed) {
+      closeFrame(item)
+      return Promise.resolve()
+    }
+
+    // A queued frame pins a decoder buffer, so its producer decodes no further until the consumer takes it
+    const taken = item.type === 'frame' ? new Promise<void>((resolve) => this.#taken.set(item, resolve)) : undefined
     this.#queue.push(item)
     this.#wake?.()
+
+    if (taken) return taken
     if (this.#queue.length < CONNECTION_CAPACITY) return Promise.resolve()
     return new Promise((resolve) => this.#waiting.push(resolve))
   }
@@ -217,8 +299,12 @@ class Connection {
   /** Drops the queue, ends the loop, and releases waiting producers so they don't hang. */
   close(): void {
     this.#closed = true
-    this.#queue.length = 0
+
+    for (const item of this.#queue.splice(0)) closeFrame(item)
     for (const resolve of this.#waiting.splice(0)) resolve()
+    for (const resolve of this.#taken.values()) resolve()
+    this.#taken.clear()
+
     this.#wake?.()
   }
 
@@ -226,18 +312,22 @@ class Connection {
     for (;;) {
       const item = this.#queue.shift() ?? (await this.#next())
       if (!item || this.#closed) return
+
+      this.#taken.get(item)?.()
+      this.#taken.delete(item)
       if (this.#queue.length < CONNECTION_CAPACITY) this.#waiting.shift()?.()
+
       try {
-        if (item.type === 'event') await this.#destination.deliverEvent(item.event)
-        else await (this.#destination.element as Consumer).receive(this.#destination, item)
+        await this.#deliver(item)
       } catch (error) {
-        this.#onError(error, this.#destination)
+        this.#onError(error)
       }
     }
   }
 
   #next(): Promise<PadOutput | undefined> {
     if (this.#closed) return Promise.resolve(undefined)
+
     return new Promise((resolve) => {
       this.#wake = () => {
         this.#wake = undefined
@@ -249,7 +339,7 @@ class Connection {
 
 if (import.meta.vitest) {
   const { describe, test, expect } = import.meta.vitest
-  const { connected, flush, packet, testChain, testSource, collectingSink, TestTransform, detachedContext } =
+  const { connected, flush, packet, testChain, testSource, collectingSink, testTransform } =
     await import('@/player/testing/elements')
   const properties: PadItem = { type: 'properties', properties: { track: 'v1' } }
   const eos: PadOutput = { type: 'event', event: { type: 'eos' } }
@@ -259,13 +349,16 @@ if (import.meta.vitest) {
   describe('Pad', () => {
     test('packets, properties, and events arrive in order, events only after the previous receive()', async () => {
       const { pad, sink } = await connected((s) => (s.slow = flush))
+
       void pad.write(properties)
       void pad.write(packet(1))
       void pad.write(eos)
       await pad.write(packet(2))
+
       await flush()
       await flush()
       await flush()
+
       expect(sink.items()).toEqual([properties, packet(1), eos, packet(2)])
     })
 
@@ -274,13 +367,17 @@ if (import.meta.vitest) {
       const { source, sink, pad: slowPad } = await connected()
       const fastPad = source.addPad()
       sink.slow = (pad) => (pad === sink.pads[0] ? blocked.promise : Promise.resolve())
+
       void slowPad.write(packet(1))
       await fastPad.write(packet(2))
       await flush()
+
       expect(sink.items(sink.pads[1])).toEqual([packet(2)])
       expect(sink.items(sink.pads[0])).toEqual([])
+
       blocked.resolve()
       await flush()
+
       expect(sink.items(sink.pads[0])).toEqual([packet(1)])
     })
 
@@ -288,36 +385,67 @@ if (import.meta.vitest) {
       const blocked = gate()
       const { chain, pad, sink } = await connected((s) => (s.slow = () => blocked.promise))
       let resolved = 0
+
       const writes = Array.from({ length: CONNECTION_CAPACITY + 8 }, (_, i) =>
         pad.write(packet(i)).then(() => resolved++),
       )
       await flush()
+
       // One item is inside receive(), the queue holds the rest up to capacity
       expect(resolved).toBe(CONNECTION_CAPACITY)
+
       await chain.destroy()
       await Promise.all(writes)
       expect(resolved).toBe(CONNECTION_CAPACITY + 8)
+
       blocked.resolve()
       await flush()
       expect(sink.items()).toEqual([])
     })
 
+    test("a frame's write waits until the consumer takes it, and teardown releases it", async () => {
+      const { Location } = await import('@/model/common/location')
+      const blocked = gate()
+      const { chain, pad } = await connected((s) => (s.slow = () => blocked.promise))
+
+      const frame = (): PadOutput => ({
+        type: 'frame',
+        frame: { track: 'v1', location: new Location(0n, 0n), properties: [], payload: { close() {} } as VideoFrame },
+      })
+
+      const written: number[] = []
+
+      for (const n of [1, 2]) void pad.write(frame()).then(() => written.push(n))
+      await flush()
+
+      // The first is inside receive(), the second waits to be taken
+      expect(written).toEqual([1])
+
+      await chain.destroy()
+      await flush()
+      expect(written).toEqual([1, 2])
+    })
+
     test('events cross a transform downstream and signals both ways when nobody handles them', async () => {
       const { chain } = testChain()
-      const transform = new TestTransform(detachedContext())
+      let transform: import('@/player/testing/elements').TestTransform | undefined
       let source: import('@/player/testing/elements').TestSource | undefined
       let sink: import('@/player/testing/elements').CollectingSink | undefined
+
       chain.addSource(testSource({ script: (s) => ((source = s), s.addPad(), s.emit('nomorepads')) }), {})
-      chain.addTransform(transform)
+      chain.addTransform(testTransform({ setup: (t) => (transform = t) }))
       chain.addSink(collectingSink({ setup: (k) => (sink = k) }))
+
       await chain.init(new AbortController().signal)
 
       const upstream: PadSignal[] = []
       source!.pads[0]!.onSignal((signal) => (upstream.push(signal), true))
       await source!.pads[0]!.write(packet(1))
       await source!.pads[0]!.write(eos)
+
       await flush()
       await flush()
+
       expect(sink!.pads[0]!.peers[0]!.element).toBe(transform)
       expect(sink!.items()).toEqual([packet(1), eos])
 
@@ -326,12 +454,68 @@ if (import.meta.vitest) {
 
       // A signal skips what's written: it reaches the sink before the packet the source can't push yet
       sink!.slow = () => new Promise(() => {})
+
       void source!.pads[0]!.write(packet(2))
       expect(source!.pads[0]!.signal({ type: 'flush' })).toBe(true)
       expect(sink!.signals).toEqual([{ type: 'flush' }])
       expect(sink!.items()).toEqual([packet(1), eos])
+
       sink!.consumeSignals = false
       expect(source!.pads[0]!.signal({ type: 'flush' })).toBe(false)
+    })
+
+    test('a frame goes to the first connection and a clone to the others, and is closed once dropped', async () => {
+      const { Location } = await import('@/model/common/location')
+      const { CapabilityCode } = await import('./define')
+      const closed: string[] = []
+      const fake = (name: string): Frame['payload'] =>
+        ({ name, close: () => closed.push(name), clone: () => fake(`${name} clone`) }) as unknown as Frame['payload']
+
+      const base = { track: 'v1', location: new Location(1n, 0n), properties: [] }
+      const frame = (name: string): PadOutput => ({ type: 'frame', frame: { ...base, payload: fake(name) } })
+
+      const sinks: import('@/player/testing/elements').CollectingSink[] = []
+      let source: import('@/player/testing/elements').TestSource | undefined
+      const { chain } = testChain()
+
+      const script = (s: import('@/player/testing/elements').TestSource) => {
+        source = s
+        s.addPad()
+        s.emit('nomorepads')
+      }
+
+      chain.addSource(testSource({ script }), {})
+      chain.addSink(collectingSink({ setup: (k) => sinks.push(k) }))
+      chain.addSink(collectingSink({ setup: (k) => sinks.push(k) }))
+      await chain.init(new AbortController().signal)
+
+      const pad = source!.pads[0]!
+
+      const first = frame('a')
+      await pad.write(first)
+      await flush()
+
+      expect(sinks[0]!.items()).toEqual([first])
+      expect(sinks[1]!.items()).toEqual([
+        { type: 'frame', frame: { ...base, payload: expect.objectContaining({ name: 'a clone' }) } },
+      ])
+
+      await source!
+        .addPad([{ direction: 'out', code: CapabilityCode.PACKAGING, value: 'raw' }])
+        .write(frame('unlinked'))
+
+      const blocked = gate()
+      for (const sink of sinks) sink.slow = () => blocked.promise
+      void pad.write(frame('received'))
+      void pad.write(frame('queued'))
+
+      await flush()
+
+      await chain.destroy()
+      await pad.write(frame('late'))
+      blocked.resolve()
+
+      expect(closed.sort()).toEqual(['late', 'queued', 'queued clone', 'unlinked'])
     })
   })
 }

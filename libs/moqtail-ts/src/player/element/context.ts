@@ -21,6 +21,7 @@
  */
 
 import type { MOQtailClient } from '@/client/client'
+import type { ElementWorker, WorkerContext } from '@/player/element/worker/player_worker'
 import { PlayerError } from '@/player/error'
 import type { MOQtailPlayer, PlayerEvents } from '@/player/player'
 import { deepEqual } from '@/player/util/json'
@@ -46,6 +47,10 @@ export interface ElementContext {
   readonly tracks: readonly CatalogTrack[]
   /** Set for elements the catalog loads, and inherited by what they load. */
   readonly catalog?: CatalogReader
+  /** Set while the player has a worker and the definition's `threads` allows it. */
+  readonly worker?: WorkerContext | undefined
+  /** Reports a fatal error from outside `receive()`, such as a decoder's or an engine's. */
+  fail(error: PlayerError): void
   /** Called by the `BaseElement` constructor, so the player hears what the instance emits. */
   attach(element: BaseElement): void
   /** Returns the existing instance when the same definition and tracks are already loaded. */
@@ -56,6 +61,14 @@ export interface ElementContext {
   probe(identifiers: Identifiers): SourceElementDefinition | undefined
   /** The active plugins' switch source that ranks first for `identifiers`, as `probe()` ranks. */
   switchSource(identifiers: Identifiers): SourceElementDefinition | undefined
+  /**
+   * How many transforms the chain would load to take the pad of the source `probe()` picks for `track`
+   * to a declared sink. Undefined when none is reached, or an element on the way doesn't `supports` the
+   * track. 0 without declared sinks, or for a source whose definition doesn't say what pad it makes.
+   * Worked out from capabilities, not `negotiate`: a declared transform that declines a pad it could take,
+   * as WebCodecs does past its first, still gets transforms loaded for it.
+   */
+  cost(track: Identifiers): Promise<number | undefined>
 }
 
 /** @public */
@@ -89,6 +102,8 @@ export class InstanceContext implements ElementContext {
   /** Loaded instances this one holds a reference to. */
   readonly #holding = new Set<Loaded>()
   #element: BaseElement | undefined
+  #destroying: Promise<void> | undefined
+  #worker: ElementWorker | undefined
 
   constructor(chain: Chain, tracks: readonly CatalogTrack[] = [], catalog?: CatalogReader) {
     this.#chain = chain
@@ -106,6 +121,10 @@ export class InstanceContext implements ElementContext {
 
   get signal(): AbortSignal {
     return this.#abort.signal
+  }
+
+  get worker(): WorkerContext | undefined {
+    return this.#worker
   }
 
   /** The instance, once its constructor ran. */
@@ -126,9 +145,28 @@ export class InstanceContext implements ElementContext {
     return selectSource(this.#chain.host.switchSources(), identifiers)
   }
 
+  fail(error: PlayerError): void {
+    this.#chain.fail(error)
+  }
+
+  cost(track: Identifiers): Promise<number | undefined> {
+    return this.#chain.cost(track)
+  }
+
   async create<E extends BaseElement>(definition: ElementDefinition<E>, options?: Record<string, any>): Promise<E> {
+    const worker = this.#chain.host.worker?.()
+    const threads = definition.threads?.(worker?.environment() ?? {}) ?? 'main'
+    if (threads !== 'main') this.#worker = worker?.context(this)
+
+    if (threads === 'worker' && !this.#worker) {
+      throw new PlayerError('UNSUPPORTED_SOURCE', `Element "${definition.name}" needs a worker`, {
+        element: definition.name,
+      })
+    }
+
     const element = await definition.init(this, options)
     this.#chain.register(element)
+
     // Destroyed while init was running: nothing will release it later
     if (this.signal.aborted) await this.destroy()
     return element
@@ -140,15 +178,19 @@ export class InstanceContext implements ElementContext {
     const table = request.shared === false ? undefined : this.#chain.sharingTable(definition)
     const key = sharingKey(tracks)
     let loaded = table?.get(key)
+
     if (loaded && !deepEqual(loaded.options, options)) {
       throw new PlayerError('UNSUPPORTED_SOURCE', `Element "${definition.name}" is already loaded with other options`, {
         element: definition.name,
       })
     }
+
     if (!loaded) {
       const context = new InstanceContext(this.#chain, tracks, request.catalog ?? this.catalog)
+
       // Before init runs, so pads it creates already know their holder
       context.holders.add(this)
+
       const created: Loaded = {
         context,
         element: context.create(definition, options),
@@ -157,25 +199,25 @@ export class InstanceContext implements ElementContext {
           if (table?.get(key) === created) table.delete(key)
         },
       }
+
       created.element.catch(created.unshare) // a failed init isn't shared
       table?.set(key, created)
       loaded = created
     }
+
     loaded.context.holders.add(this)
     this.#holding.add(loaded)
+
     return loaded.element as Promise<E>
   }
 
-  /** Aborts the signal, destroys the element, then releases what it loaded. */
-  async destroy(): Promise<void> {
-    this.#abort.abort()
-    const element = this.#element
-    try {
-      await element?.destroy()
-    } finally {
-      if (element) this.#chain.unregister(element)
-      for (const loaded of [...this.#holding]) await this.#drop(loaded)
-    }
+  /** Aborts the signal, destroys the element once, then releases what it loaded. */
+  destroy(): Promise<void> {
+    // Called during init, before the constructor ran: `create` destroys the element once init returns
+    if (!this.#element) return this.#destroy()
+
+    this.#destroying ??= this.#destroy()
+    return this.#destroying
   }
 
   async release(element: BaseElement): Promise<void> {
@@ -183,10 +225,24 @@ export class InstanceContext implements ElementContext {
     if (loaded) await this.#drop(loaded)
   }
 
+  async #destroy(): Promise<void> {
+    this.#abort.abort()
+    const element = this.#element
+
+    try {
+      await element?.destroy()
+    } finally {
+      this.#worker?.release()
+      if (element) this.#chain.unregister(element)
+      for (const loaded of [...this.#holding]) await this.#drop(loaded)
+    }
+  }
+
   async #drop(loaded: Loaded): Promise<void> {
     this.#holding.delete(loaded)
     loaded.context.holders.delete(this)
     if (loaded.context.holders.size > 0) return
+
     loaded.unshare()
     await loaded.context.destroy()
   }
@@ -206,9 +262,11 @@ if (import.meta.vitest) {
   async function parents(count: number) {
     const { chain } = testChain()
     const sources: Source[] = []
+
     for (let i = 0; i < count; i++) {
       chain.addSource(testSource({ script: (s) => (sources.push(s), s.emit('nomorepads')) }), {})
     }
+
     await chain.init(new AbortController().signal)
     return { chain, sources }
   }
@@ -219,15 +277,18 @@ if (import.meta.vitest) {
     test('one instance for the same definition and tracks, destroyed after its last holder', async () => {
       const { chain, sources } = await parents(2)
       const [a, b] = sources as [Source, Source]
+
       const first = await a.ctx.load(child, { tracks: [track('v1'), track('a1')] })
       const second = await b.ctx.load(child, { tracks: [track('a1'), track('v1')] })
       const other = await b.ctx.load(child, { tracks: [track('v2')] })
+
       expect(second).toBe(first)
       expect(other).not.toBe(first)
       expect(chain.sources).toEqual([a, b, first, other])
 
       await teardown(a)
       expect(first.signal.aborted).toBe(false)
+
       await teardown(b)
       expect([first.signal.aborted, other.signal.aborted]).toEqual([true, true])
       expect(chain.sources).toEqual([])
@@ -236,9 +297,11 @@ if (import.meta.vitest) {
     test('a later load with different options is a PlayerError', async () => {
       const { sources } = await parents(2)
       await sources[0]!.ctx.load(child, { tracks: [track('v1')], options: { switchFrom: true } })
+
       await expect(
         sources[1]!.ctx.load(child, { tracks: [track('v1')], options: { switchFrom: true } }),
       ).resolves.toBeDefined()
+
       await expect(sources[1]!.ctx.load(child, { tracks: [track('v1')] })).rejects.toMatchObject({
         name: 'PlayerError',
         code: 'UNSUPPORTED_SOURCE',
@@ -249,6 +312,7 @@ if (import.meta.vitest) {
     test('release drops one child, unless another holder keeps it', async () => {
       const { sources } = await parents(2)
       const [a, b] = sources as [Source, Source]
+
       const v1 = await a.ctx.load(child, { tracks: [track('v1')] })
       const v2 = await a.ctx.load(child, { tracks: [track('v2')] })
       expect(await b.ctx.load(child, { tracks: [track('v2')] })).toBe(v2)
@@ -256,18 +320,37 @@ if (import.meta.vitest) {
       await a.ctx.release(v1)
       await a.ctx.release(v2)
       expect([v1.signal.aborted, v2.signal.aborted]).toEqual([true, false])
+
       await b.ctx.release(v2)
       expect(v2.signal.aborted).toBe(true)
+    })
+
+    test('destroy runs the element’s destroy once, however often it is called', async () => {
+      const { sources } = await parents(1)
+      const source = sources[0]!
+      const destroy = source.destroy.bind(source)
+      let calls = 0
+
+      source.destroy = () => {
+        calls++
+        return destroy()
+      }
+
+      await Promise.all([teardown(source), teardown(source)])
+      expect(calls).toBe(1)
     })
 
     test('unshared loads of one track coexist, with their own options', async () => {
       const { sources } = await parents(1)
       const parent = sources[0]!
+
       const shared = await parent.ctx.load(child, { tracks: [track('v1')] })
       const first = await parent.ctx.load(child, { tracks: [track('v1')], shared: false })
       const second = await parent.ctx.load(child, { tracks: [track('v1')], options: { other: 1 }, shared: false })
+
       expect(new Set([shared, first, second]).size).toBe(3)
       expect(await parent.ctx.load(child, { tracks: [track('v1')] })).toBe(shared)
+
       await parent.ctx.release(first)
       expect([first.signal.aborted, second.signal.aborted]).toEqual([true, false])
     })
@@ -275,12 +358,14 @@ if (import.meta.vitest) {
     test('releasing a parent releases its children recursively, except what another holder keeps', async () => {
       const { sources } = await parents(2)
       const [a, b] = sources as [Source, Source]
+
       const middle = await a.ctx.load(child, { tracks: [track('v1')] })
       const shared = await middle.ctx.load(child, { tracks: [track('timeline')] })
       expect(await b.ctx.load(child, { tracks: [track('timeline')] })).toBe(shared)
 
       await teardown(a)
       expect([middle.signal.aborted, shared.signal.aborted]).toEqual([true, false])
+
       await teardown(b)
       expect(shared.signal.aborted).toBe(true)
     })

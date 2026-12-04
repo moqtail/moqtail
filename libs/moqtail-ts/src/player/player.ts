@@ -21,8 +21,9 @@
 
 import type { MOQtailClient } from '@/client/client'
 import type { MOQtailClientOptions, ObjectOrdering } from '@/client/types'
-import type { SetupOptions } from '@/model/parameter/setup_option'
-import type { SinkElement, SourceElement, TransformElement } from '@/player/element/base'
+import type { SetupOptions } from '@/model/parameters'
+import { DEFAULT_CATALOG_TIMEOUT_MS } from '@/player/constants'
+import type { SinkElement, SourceElement } from '@/player/element/base'
 import { Chain } from '@/player/element/chain'
 import {
   hasInterface,
@@ -30,6 +31,7 @@ import {
   type Identifiers,
   type SinkElementDefinition,
   type SourceElementDefinition,
+  type TransformElementDefinition,
 } from '@/player/element/define'
 import type { TimelineEvent } from '@/player/element/event_timeline'
 import {
@@ -41,16 +43,20 @@ import {
   type Rendition,
 } from '@/player/element/interfaces'
 import { selectSource } from '@/player/element/negotiation'
-import { BUILT_IN_SOURCES } from '@/player/elements'
+import { Preroll } from '@/player/element/source/preroll'
+import { BUILT_IN_SOURCES, BUILT_IN_TRANSFORMS, MSE, Playout } from '@/player/elements'
 import type { CatalogElement } from '@/player/elements/catalog/element'
-import { MSE, checkOptions } from '@/player/elements/mse'
+import { spawnWorker, type PlayerWorker } from '@/player/element/worker/player_worker'
+import { checkOptions } from '@/player/elements/mse/meta'
 import { rangeAt } from '@/player/elements/mse/gaps'
 import type { MSEOptions } from '@/player/elements/mse/sink'
+import type { PlayoutOptions } from '@/player/elements/playout/sink'
+import { within } from '@/player/util/async'
 import { Emitter } from '@/util/emitter'
 import { logger } from '@/util/logger'
 import { acquire, check, clientKey, currentClient, release, type ClientOptions, type SlotMember } from './client_slot'
 import { PlayerError } from './error'
-import { parseMsfUrl } from './msf_url'
+import { parseMsfUrl, type MsfSource } from './msf_url'
 import {
   activePlugins,
   initPlugins,
@@ -83,6 +89,16 @@ export interface MOQtailPlayerOptions {
   maxCatalogBytes?: number
   /** How media sources order each request's objects. Default: a 150 ms window. */
   objectOrdering?: ObjectOrdering
+  /**
+   * Runs the engines of elements that allow it, such as decoding and canvas rendering, in a worker
+   * the player starts, where the browser has what they need. Default true.
+   */
+  preferWorker?: boolean
+  /**
+   * Starts the worker from your own script, which calls `serveWorker` from `moqtail/player/worker`
+   * with your elements' engines. Used with `preferWorker` only.
+   */
+  worker?: () => Worker
 }
 
 /** @public The media-ui-extensions stream type (proposal 0010). */
@@ -130,6 +146,17 @@ const STATE_EVENTS: Partial<Record<PlayerState, 'playing' | 'pause' | 'stalled' 
 const STAGES = ['source', 'transform', 'sink'] as const
 type Stage = (typeof STAGES)[number]
 
+interface DeclaredSource {
+  source: MsfSource
+  options: object
+}
+
+interface SelectedSource {
+  definition: SourceElementDefinition
+  identifiers: Identifiers
+  options: object
+}
+
 /** @public */
 export class MOQtailPlayer extends Emitter<PlayerEvents> {
   readonly options: Readonly<MOQtailPlayerOptions>
@@ -139,18 +166,20 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
   readonly #definitions: ElementDefinition[] = []
   readonly #plugins: readonly PluginInstance[]
   /** What `source()` adds; its element is picked in `init()`, once the active plugins are known. */
-  readonly #declaredSources: { identifiers: Identifiers; options: object }[] = []
+  readonly #declaredSources: DeclaredSource[] = []
   readonly #chain: Chain
   /** Aborted by `destroy()`; its reason is what every later call rejects with. */
   readonly #abort = new AbortController()
   readonly #member: SlotMember = {
     reconnecting: (attempt) => {
       this.#sessionLost = true
+
       // `ended` only moves to reconnecting when a seek back needs the session
       if (this.#state !== 'ended' && canTransition(this.#state, 'reconnecting')) {
         this.#resume = this.#state
         this.#setState('reconnecting')
       }
+
       this.emit('reconnecting', attempt)
     },
     reconnected: () => {
@@ -168,6 +197,7 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
   /** The active plugins' features, from the first SERVER_SETUP. Kept across reconnects. */
   #features: Features = resolveFeatures([])
   #client: MOQtailClient | undefined
+  #worker: PlayerWorker | undefined
   /** Where `reconnecting` returns to; the media sink updates it meanwhile. */
   #resume: PlayerState = 'idle'
   #stage: Stage = 'source'
@@ -196,20 +226,25 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
     const setupOptions = mergeSetupOptions(options.client?.setupOptions, this.#plugins)
     this.#clientOptions = { ...options.client, ...(setupOptions && { setupOptions }) }
     this.#clientKey = clientKey(this.#clientOptions)
+
     this.#chain = new Chain({
       player: this,
       client: currentClient,
       definitions: () => this.#sourceDefinitions(),
       switchSources: () => this.#features.switchSources,
+      transformDefinitions: () => this.#transformDefinitions(),
+      worker: () => this.#worker,
       warn: (warning) => {
         if (!this.#abort.signal.aborted && this.#state !== 'error') this.emit('warning', warning)
       },
       fail: (error) => this.#fail(error),
     })
+
     this.on('streamtypechange', (type) => {
       this.#streamType = type
       this.#control()
     })
+
     // A catalog update may add a source that provides ABR; a selection may pick a rendition manually
     this.on('catalog', () => this.#control())
     this.on('selectionchange', () => this.#control())
@@ -260,10 +295,14 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
     return hasInterface(source, ABR) || (this.#features.abrController !== undefined && this.#abrDrivable())
   }
 
-  /** Registers an element on this player only. Call it before `source()`. */
+  /**
+   * Registers an element on this player only, ahead of the plugins' and built-in ones: a source for
+   * the probe, a transform for the chain to load where a pad needs one. Call it before `source()`.
+   */
   registerElement(definition: ElementDefinition): this {
     this.#order('source', 'registerElement')
     if (this.#origin !== undefined) throw new TypeError('registerElement() must be called before source()')
+
     this.#definitions.push(definition)
     return this
   }
@@ -279,43 +318,62 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
     const source = parseMsfUrl(uri)
     if (source.connection === 'q')
       throw new PlayerError('UNSUPPORTED_SOURCE', 'connection=q is not available in browsers')
+
     if (this.#origin !== undefined && this.#origin !== source.url) {
       throw new PlayerError('UNSUPPORTED_ORIGIN', `This player already uses ${this.#origin}`)
     }
+
     check(source.url, this.#clientKey)
-    const identifiers = { ...source } // a type literal, so it fits `Identifiers`' index signature
-    this.#declaredSources.push({ identifiers, options })
+    this.#declaredSources.push({ source, options })
     this.#origin = source.url
     return this
   }
 
-  transform(element: TransformElement): this {
+  /** Adds a transform, created with `options` after the sources, in call order. */
+  transform(definition: TransformElementDefinition, options: Record<string, unknown> = {}): this {
     this.#order('transform', 'transform')
-    this.#chain.addTransform(element)
+    if (!('init' in definition) || definition.type !== 'transform') {
+      throw new TypeError('transform() takes a transform element definition')
+    }
+
+    this.#chain.addTransform(definition, options)
     this.#stage = 'transform'
     return this
   }
 
-  /** A video element gets the `MSE` sink with `options`. */
+  /** A video element gets the `MSE` sink with `options`, a canvas the `Playout` sink with them. */
   sink(video: HTMLVideoElement, options?: Omit<MSEOptions, 'video'>): this
+  sink(canvas: HTMLCanvasElement, options?: Omit<PlayoutOptions, 'canvas'>): this
   sink(definition: SinkElementDefinition, options?: Record<string, unknown>): this
-  sink(target: HTMLVideoElement | SinkElementDefinition, options: Record<string, unknown> = {}): this {
+  sink(
+    target: HTMLVideoElement | HTMLCanvasElement | SinkElementDefinition,
+    options: Record<string, unknown> = {},
+  ): this {
     this.#order('sink', 'sink')
+
     if (typeof HTMLVideoElement !== 'undefined' && target instanceof HTMLVideoElement) {
       const sinkOptions = { ...options, video: target }
       checkOptions(sinkOptions)
       this.#chain.addSink(MSE, sinkOptions)
+    } else if (typeof HTMLCanvasElement !== 'undefined' && target instanceof HTMLCanvasElement) {
+      this.#chain.addSink(Playout, { ...options, canvas: target })
     } else if ('init' in target && target.type === 'sink') this.#chain.addSink(target, options)
-    else throw new TypeError('sink() takes an HTMLVideoElement or a sink element definition')
+    else throw new TypeError('sink() takes an HTMLVideoElement, an HTMLCanvasElement or a sink element definition')
+
     this.#stage = 'sink'
     return this
   }
 
-  /** Connects and negotiates the chain; rejects with `UNSUPPORTED_SOURCE` when no element accepts a source. Idempotent. */
+  /**
+   * Connects and negotiates the chain; rejects with `UNSUPPORTED_SOURCE` when no element accepts a
+   * source. A track URL no element accepts alone is requested, and probed again by its properties.
+   * Idempotent.
+   */
   init(): Promise<void> {
     if (this.#abort.signal.aborted) return Promise.reject(this.#abort.signal.reason)
     const origin = this.#origin
     if (origin === undefined) return Promise.reject(new TypeError('source() must be called before init()'))
+
     return (this.#initializing ??= this.#init(origin))
   }
 
@@ -346,6 +404,7 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
   /** Seconds. Resolves or rejects as the media sink's `seek()` does. */
   async seek(mediaTime: number): Promise<void> {
     const sink = this.#sink()
+
     if (this.#state === 'ended' && this.#sessionLost && rangeAt(mediaTime, sink.buffered) === -1) {
       this.#resume = 'ended'
       this.#setState('reconnecting')
@@ -354,6 +413,7 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
         throw this.#lostError
       }
     }
+
     await sink.seek(mediaTime)
   }
 
@@ -368,18 +428,36 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
 
   async #init(origin: string): Promise<void> {
     this.#setState('connecting')
+    const prerolls: Preroll[] = []
+
     try {
-      const client = await acquire(this.#member, origin, this.#clientOptions)
+      const worker = this.options.preferWorker === false ? undefined : spawnWorker(this.options.worker)
+      this.#worker = worker
+
+      const [client, started] = await Promise.all([
+        acquire(this.#member, origin, this.#clientOptions),
+        worker?.start(this.#abort.signal),
+      ])
+      if (!started) this.#worker = undefined
       this.#abort.signal.throwIfAborted()
+
       this.#useClient(client)
       this.#features = resolveFeatures(activePlugins(this.#plugins, client.serverSetup))
-      for (const { identifiers, options } of this.#declaredSources) {
-        const definition = selectSource(this.#sourceDefinitions(), identifiers)
-        if (!definition) throw new PlayerError('UNSUPPORTED_SOURCE', `No element accepts track "${identifiers.track}"`)
+
+      const results = await Promise.allSettled(this.#declaredSources.map((d) => this.#select(d, client, prerolls)))
+      for (const result of results) {
+        if (result.status === 'rejected') throw result.reason
+        const { definition, identifiers, options } = result.value
         this.#chain.addSource(definition, identifiers, options)
+        // Only a preroll sets `isLive`: with a catalog, the catalog element emits the stream type
+        const type = identifiers.isLive === undefined ? undefined : identifiers.isLive ? 'live' : 'on-demand'
+        if (type && type !== this.#streamType) this.emit('streamtypechange', type)
       }
+
       const outcome = await this.#chain.init(this.#abort.signal)
+      if (this.#worker && !this.#worker.used) this.#terminateWorker()
       if (this.#error) throw this.#error // failed while negotiating, e.g. the session couldn't be recovered
+
       this.#watchSink()
       this.#setState(outcome)
       this.#negotiated = true
@@ -391,27 +469,86 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
           : new PlayerError('UNSUPPORTED_SOURCE', 'An element failed to initialise', { cause })
       this.#fail(error)
       throw error
+    } finally {
+      for (const preroll of prerolls) preroll.cancel()
     }
+  }
+
+  /**
+   * The element for a declared source, by its URL, or else by the track properties and the
+   * objects of a request for it (`Preroll`), which the element then reads on.
+   * @throws PlayerError `UNSUPPORTED_SOURCE` when no element accepts it, `CATALOG_TIMEOUT` when
+   * the track doesn't answer within `catalogTimeoutMs`.
+   */
+  async #select(
+    { source, options }: DeclaredSource,
+    client: MOQtailClient,
+    prerolls: Preroll[],
+  ): Promise<SelectedSource> {
+    const definitions = this.#sourceDefinitions()
+    const identifiers: Identifiers = { ...source }
+    const definition = selectSource(definitions, identifiers)
+    if (definition) return { definition, identifiers, options }
+
+    const preroll = new Preroll(client, source, this.options.objectOrdering)
+    prerolls.push(preroll)
+    const timeoutMs = this.options.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS
+    const timedOut = () =>
+      new PlayerError('CATALOG_TIMEOUT', `Track "${source.track}" sent nothing within ${timeoutMs} ms`)
+    const wait = <T>(promise: Promise<T>) => within(promise, timeoutMs, this.#abort.signal, timedOut)
+
+    const trackProperties = await wait(preroll.trackProperties())
+    let probed: Identifiers = { ...identifiers, isLive: preroll.isLive, trackProperties }
+    let accepted = selectSource(definitions, probed)
+
+    // The first group at most: each starts at a key frame (LOC 4.2), so a later one tells a probe nothing new
+    while (!accepted) {
+      const object = await wait(preroll.read())
+      if (!object || object.location.group !== preroll.objects[0]!.location.group) break
+      probed = { ...probed, objects: [...preroll.objects] }
+      accepted = selectSource(definitions, probed)
+    }
+
+    if (!accepted) throw new PlayerError('UNSUPPORTED_SOURCE', `No element accepts track "${source.track}"`)
+
+    const { locationRanges, mediaTimeRanges, wallclockRanges } = source
+    const ranges = { locationRanges, mediaTimeRanges, wallclockRanges }
+    return { definition: accepted, identifiers: probed, options: { ...options, ranges, preroll } }
   }
 
   async #destroy(): Promise<void> {
     this.#abort.abort(new PlayerError('ABORTED', 'The player was destroyed'))
     this.#client = undefined
     this.#control()
+
     const teardown = this.#chain.destroy()
     const released = release(this.#member, teardown)
+
     try {
       await teardown
     } finally {
+      this.#terminateWorker()
       await released
       this.#setState('destroyed')
     }
+  }
+
+  #terminateWorker(): void {
+    this.#worker?.terminate()
+    this.#worker = undefined
   }
 
   /** Built-in sources last, so they lose probe ties. */
   #sourceDefinitions(): SourceElementDefinition[] {
     return [...this.#definitions, ...this.#features.elements, ...BUILT_IN_SOURCES].filter(
       (d): d is SourceElementDefinition => d.type === 'source',
+    )
+  }
+
+  /** Built-in transforms last, so they lose ties when the chain plans the transforms a pad needs. */
+  #transformDefinitions(): TransformElementDefinition[] {
+    return [...this.#definitions, ...this.#features.elements, ...BUILT_IN_TRANSFORMS].filter(
+      (d): d is TransformElementDefinition => d.type === 'transform',
     )
   }
 
@@ -426,6 +563,7 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
 
   #sink(): SinkElement & MediaSinkElement {
     if (this.#abort.signal.aborted) throw this.#abort.signal.reason
+
     const sink = this.mediaSink
     if (!sink) throw new PlayerError('NO_MEDIA_SINK', 'The player has no media sink')
     return sink
@@ -434,6 +572,7 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
   #watchSink(): void {
     const sink = this.mediaSink
     if (!sink) return
+
     for (const [event, state] of SINK_EVENTS) {
       sink.addEventListener(
         event,
@@ -455,13 +594,16 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
   #control(): void {
     const sink = this.mediaSink
     if (!sink) return
+
     const buffer = this.#features.bufferController
     const live = this.#live()
+
     if (buffer && live !== this.#bufferAttached) {
       this.#bufferAttached = live
       if (live) buffer.attach(this, sink)
       else buffer.detach()
     }
+
     const abr = this.#features.abrController
     const drive = this.#abrDrivable() && !this.mediaSources.some(isPinned)
     if (abr && drive !== this.#abrAttached) {
@@ -499,6 +641,7 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
       logger.warn('MOQtailPlayer', `error while ${this.#state}`, error)
       return
     }
+
     this.#error = error
     this.emit('error', error)
     this.#setState('error')
@@ -513,8 +656,10 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
       logger.error('MOQtailPlayer', message)
       return
     }
+
     this.#state = next
     this.emit('statechange', next, previous)
+
     const event = STATE_EVENTS[next]
     if (event) this.emit(event)
   }
@@ -527,13 +672,21 @@ function isPinned(source: MediaSourceElement): boolean {
 }
 
 if (import.meta.vitest) {
-  const { describe, test, expect, beforeEach, afterEach } = import.meta.vitest
-  const { fakeClients } = await import('@/player/testing/client')
-  const { abrPlugin, bufferPlugin, testSource, fakeMediaSink, flush } = await import('@/player/testing/elements')
+  const { describe, test, expect, beforeEach, afterEach, vi } = import.meta.vitest
+  const { fakeClients, mediaObject, testObject } = await import('@/player/testing/client')
+  type FakeClient = import('@/player/testing/client').FakeClient
+  const { UnknownTrackProperty } = await import('@/model/property/track_property')
+  const { VideoConfig } = await import('@/model/property/video_config')
+  const { CodecString } = await import('@/model/property/codec_string')
+  const { inProcessWorker } = await import('@/player/testing/worker')
+  const { abrPlugin, bufferPlugin, collectingSink, testSource, testTransform, fakeMediaSink, flush, settle } =
+    await import('@/player/testing/elements')
+  const { definitionOf } = await import('@/player/element/define')
+  const { sourceCapabilities } = await import('@/player/element/negotiation')
+  type BaseElement = import('@/player/element/base').BaseElement
+  type CollectingSink = import('@/player/testing/elements').CollectingSink
   const { definePlugin } = await import('./plugin')
   const { CapabilityCode } = await import('@/player/element/define')
-  const { SetupOptions } = await import('@/model/parameter/setup_option')
-  const { Setup } = await import('@/model/control/setup')
   type Feature = import('./plugin').Feature
   type Sink = import('@/player/testing/elements').FakeMediaSink
   type Source = import('@/player/testing/elements').TestSource
@@ -560,6 +713,7 @@ if (import.meta.vitest) {
       const player = new MOQtailPlayer()
       expect(() => player.source('https://example.com')).toThrow(code('UNSUPPORTED_SOURCE'))
       expect(() => player.source(`${URL}&connection=q`)).toThrow(code('UNSUPPORTED_SOURCE'))
+
       player.registerElement(media).source(URL)
       expect(() => player.source('moqt://other.example.com/app#msf:ns--catalog')).toThrow(code('UNSUPPORTED_ORIGIN'))
       expect(player.state).toBe('idle')
@@ -568,9 +722,11 @@ if (import.meta.vitest) {
     test('builder calls out of order are TypeErrors', () => {
       const player = make()
       expect(() => player.source(URL)).toThrow(TypeError)
-      expect(() => player.transform({} as TransformElement)).toThrow(TypeError)
+      expect(() => player.transform(testTransform())).toThrow(TypeError)
+      expect(() => new MOQtailPlayer().source(URL).transform(media as never)).toThrow(TypeError)
       expect(() => player.registerElement(media)).toThrow(TypeError)
       expect(() => player.sink({} as HTMLVideoElement)).toThrow(TypeError)
+
       void player.init()
       expect(() => player.sink(fakeMediaSink)).toThrow(TypeError)
     })
@@ -578,31 +734,72 @@ if (import.meta.vitest) {
     test('init and start are idempotent, and the state follows the sink and the session', async () => {
       const player = make()
       const log = record(player)
+
       expect(player.init()).toBe(player.init())
       expect(player.start()).toBe(player.start())
       await player.start()
+
       const sink = player.mediaSink as Sink
       expect([sink.calls, fakes.clients.length]).toEqual([['play'], 1])
+
       sink.dispatch('waiting') // waiting before the first `playing` isn't a stall
       sink.dispatch('playing')
       sink.seeking = true
       sink.dispatch('waiting') // nor is waiting for a seek
       sink.seeking = false
       for (const event of ['pause', 'waiting', 'playing']) sink.dispatch(event)
+
       fakes.clients[0]!.drop()
       sink.dispatch('waiting') // ran dry while reconnecting: that's where it returns to
       await flush()
+
       sink.ended = true
       sink.dispatch('pause') // the element pauses right before `ended`
       sink.dispatch('ended')
+
       await player.seek(0)
       sink.dispatch('playing')
       await player.destroy()
+
       expect(log).toEqual([
         ...['connecting', 'ready', 'playing', 'paused', 'stalled', 'playing', 'reconnecting', 'stalled'],
         ...['ended', 'playing', 'destroyed'],
       ])
       expect(fakes.clients[1]!.disconnected).toBe(true)
+    })
+
+    test('the worker option replaces the default spawn, preferWorker: false spawns none, and a worker no engine used is terminated', async () => {
+      const spawned: string[] = []
+      vi.stubGlobal(
+        'Worker',
+        class {
+          constructor() {
+            spawned.push('default')
+            throw new DOMException('no script', 'SecurityError')
+          }
+        },
+      )
+
+      try {
+        await make({ preferWorker: false }).init()
+        expect(spawned).toEqual([])
+
+        const terminated: string[] = []
+        const worker = () => {
+          spawned.push('option')
+          const served = inProcessWorker()
+          return Object.assign(served, { terminate: () => terminated.push('option') })
+        }
+        const player = make({ worker })
+        await player.init()
+        expect([spawned, terminated]).toEqual([['option'], ['option']])
+
+        // A default spawn that fails leaves the player on the main thread
+        await make().init()
+        expect(spawned).toEqual(['option', 'default'])
+      } finally {
+        vi.unstubAllGlobals()
+      }
     })
 
     test('fatal errors reject init or move to error and pause; a lost session while ended waits for a seek', async () => {
@@ -618,11 +815,6 @@ if (import.meta.vitest) {
       empty.on('error', (e) => errors.push(e))
       await expect(empty.source(URL).sink(fakeMediaSink).init()).rejects.toMatchObject({ code: 'NO_MEDIA_SINK' })
       expect([empty.state, errors]).toEqual(['error', [code('NO_MEDIA_SINK')]])
-
-      // Picked once the plugins are known, so it's init() that rejects
-      const unplayable = new MOQtailPlayer().source('moqt://relay.example.com/app#msf:ns--video').sink(fakeMediaSink)
-      await expect(unplayable.init()).rejects.toMatchObject({ code: 'UNSUPPORTED_SOURCE' })
-      await unplayable.destroy()
 
       const player = make()
       await player.init()
@@ -650,6 +842,7 @@ if (import.meta.vitest) {
       const late = Promise.withResolvers<void>()
       const slow = testSource({ script: (s) => void (s.addPad(), late.promise.then(() => s.emit('nomorepads'))) })
       const player = new MOQtailPlayer({ client: { reconnectAttempts: 1 } }).registerElement(slow).source(URL)
+
       const init = player.sink(fakeMediaSink).init()
       await flush()
       fakes.clients[0]!.drop()
@@ -664,15 +857,18 @@ if (import.meta.vitest) {
       const idle = make()
       const connecting = make()
       const pending = connecting.init()
+
       await idle.destroy()
       await connecting.destroy()
       await expect(pending).rejects.toMatchObject({ code: 'ABORTED' })
+
       for (const player of [idle, connecting]) {
         expect(player.state).toBe('destroyed')
         expect(() => player.source(URL)).toThrow(code('ABORTED'))
         await expect(player.play()).rejects.toMatchObject({ code: 'ABORTED' })
         await expect(player.init()).rejects.toMatchObject({ code: 'ABORTED' })
       }
+
       const reconnecting = make()
       await reconnecting.init()
       fakes.clients.at(-1)!.drop()
@@ -692,8 +888,10 @@ if (import.meta.vitest) {
       await player.init()
       const sink = player.mediaSink as Sink
       sink.playResult = () => Promise.reject(new DOMException('gesture needed', 'NotAllowedError'))
+
       await expect(player.start()).rejects.toMatchObject({ name: 'NotAllowedError' })
       expect([player.state, blocked]).toEqual(['paused', 1])
+
       player.setPlaybackRate(1.5)
       await player.pause()
       expect(sink.calls).toEqual(['play', 'rate 1.5', 'pause'])
@@ -708,11 +906,14 @@ if (import.meta.vitest) {
       player.emit('streamtypechange', 'live')
       plain.emit('streamtypechange', 'live')
       expect(player.bufferController).toBeUndefined()
+
       await Promise.all([player.init(), plain.init()])
       expect([player.bufferController, plain.bufferController]).toEqual([buffer, undefined])
+
       player.emit('streamtypechange', 'on-demand')
       expect(player.bufferController).toBeUndefined()
       player.emit('streamtypechange', 'live')
+
       await Promise.all([player.destroy(), plain.destroy()])
       expect(calls).toEqual(['attach', 'detach', 'attach', 'detach'])
     })
@@ -726,17 +927,22 @@ if (import.meta.vitest) {
         .registerElement(switching)
         .source(URL)
         .sink(fakeMediaSink)
+
       for (const p of [player, withAbr]) p.emit('streamtypechange', 'live')
+
       await Promise.all([player.init(), withAbr.init()])
       expect([player.abrController, withAbr.abrController]).toEqual([controller, undefined])
+
       // It drives no source of its own, but stays available to the one that switches itself
       expect([player.isAbrAvailable(player.sources[0]!), withAbr.isAbrAvailable(withAbr.sources[0]!)]).toEqual([
         true,
         true,
       ])
+
       player.emit('streamtypechange', 'on-demand')
       expect([player.abrController, player.isAbrAvailable(player.sources[0]!)]).toEqual([undefined, false])
       player.emit('streamtypechange', 'live')
+
       await Promise.all([player.destroy(), withAbr.destroy()])
       expect(calls).toEqual(['attach', 'detach', 'attach', 'detach'])
     })
@@ -745,10 +951,12 @@ if (import.meta.vitest) {
       const [a, b] = [make(), make()]
       const other = make({ client: { reconnectAttempts: 2 } }) // checked on connect, nothing is live yet
       await Promise.all([a.init(), b.init()])
+
       await expect(other.init()).rejects.toMatchObject({ code: 'UNSUPPORTED_ORIGIN' })
       expect(() => new MOQtailPlayer().registerElement(media).source('moqt://x.example.com/a#msf:ns--catalog')).toThrow(
         code('UNSUPPORTED_ORIGIN'),
       )
+
       const events: string[] = []
       for (const [name, player] of [
         ['a', a],
@@ -758,6 +966,7 @@ if (import.meta.vitest) {
         player.on('reconnected', () => events.push(`${name} reconnected`))
         player.on('client', () => events.push(`${name} client`))
       }
+
       expect(a.client).toBe(fakes.clients[0])
       fakes.clients[0]!.drop()
       await flush()
@@ -766,6 +975,7 @@ if (import.meta.vitest) {
         ...['a client', 'a reconnected', 'b client', 'b reconnected'],
       ])
       expect(a.client).toBe(fakes.clients[1])
+
       await a.destroy()
       expect(fakes.clients[1]!.disconnected).toBe(false)
       await b.destroy()
@@ -778,12 +988,13 @@ if (import.meta.vitest) {
         definePlugin({
           name,
           setup: (_, setup) => {
-            setup.addSstsAlgorithms([algorithm])
+            setup.sstsAlgorithms = [BigInt(algorithm)]
             return true
           },
-          negotiated: (_, serverSetup) => serverSetup.setupOptions.length > 0,
+          negotiated: (_, serverSetup) => Object.keys(serverSetup.options).length > 0,
           features,
         })()
+
       expect(() => new MOQtailPlayer({ plugins: [offering('one', 1), offering('two', 2)] })).toThrow(
         code('UNSUPPORTED_ORIGIN'),
       )
@@ -797,6 +1008,7 @@ if (import.meta.vitest) {
           script: async (s) => {
             const picked = s.ctx.probe({ track: 'video' })
             if (picked) await s.ctx.load(picked)
+
             s.addPad()
             s.emit('nomorepads')
           },
@@ -809,6 +1021,7 @@ if (import.meta.vitest) {
           { type: 'element', item: video },
         ]),
       ]
+
       // The fake relay sends no setup parameters: the plugin is inactive, even for the top-level track
       const inactive = new MOQtailPlayer({ plugins: plugins() }).registerElement(top).source(URL).sink(fakeMediaSink)
       await inactive.init()
@@ -816,12 +1029,165 @@ if (import.meta.vitest) {
       await inactive.destroy()
 
       fakes.restore()
-      fakes = fakeClients(undefined, new Setup(new SetupOptions().addSstsAlgorithms([1]).build()))
+      fakes = fakeClients(undefined, { kind: 'setup', options: { sstsAlgorithms: [1n] } })
+
       const player = new MOQtailPlayer({ plugins: plugins() }).registerElement(top).source(URL).sink(fakeMediaSink)
       await player.init()
       expect(player.sources.map((s) => s.definition.name).sort()).toEqual(['plugin-top', 'video'])
       expect(() => new MOQtailPlayer().registerElement(top).source(URL)).toThrow(code('UNSUPPORTED_ORIGIN'))
       await player.destroy()
+    })
+
+    describe('with a catalog', () => {
+      /** A source adding one pad of its packaging and its track's role. */
+      const packaged = (packaging: string) =>
+        testSource({
+          name: packaging,
+          packaging,
+          probe: (t) => t.packaging === packaging,
+          script: (s) => {
+            s.addPad(sourceCapabilities(testSource({ packaging }), s.ctx.tracks[0]!.role)!)
+            s.emit('nomorepads')
+          },
+        })
+      const video = { codec: 'avc1.64001f', framerate: 30 }
+      const audio = { codec: 'opus', samplerate: 48_000, channelConfig: '2' }
+      const tracks = ['cmaf', 'loc'].flatMap((packaging) => [
+        { name: `v_${packaging}`, packaging, role: 'video', altGroup: 1, isLive: true, ...video },
+        { name: `a_${packaging}`, packaging, role: 'audio', altGroup: 2, isLive: true, ...audio },
+      ])
+
+      /** Plays a catalog offering every track in CMAF and in LOC into `sink`, with `registered` elements. */
+      async function play(sink: SinkElementDefinition, ...registered: ElementDefinition[]) {
+        const player = new MOQtailPlayer()
+        for (const definition of [packaged('cmaf'), packaged('loc'), ...registered]) player.registerElement(definition)
+
+        const init = player.source(URL).sink(sink).init()
+        await settle()
+
+        const json = JSON.stringify({ version: 'draft-01', tracks })
+        fakes.clients[0]!.last.push(testObject('catalog', 0, 0, new TextEncoder().encode(json)))
+        await init
+        return player
+      }
+      const sourcesOf = (player: MOQtailPlayer) => player.sources.map((s) => definitionOf(s)!.name)
+
+      test('the catalog picks the sets the declared sink can play: CMAF for an MSE-like sink, LOC for a raw one', async () => {
+        const mse = await play(collectingSink({ packaging: 'cmaf' }))
+        const canvas = await play(collectingSink({ packaging: 'raw' }), testTransform({ takes: 'loc', makes: 'raw' }))
+        expect([sourcesOf(mse), sourcesOf(canvas)]).toEqual([
+          ['cmaf', 'cmaf', 'catalog'],
+          ['loc', 'loc', 'catalog'],
+        ])
+      })
+
+      test('a catalog no declared sink can play is NO_MEDIA_SINK', async () => {
+        await expect(play(collectingSink({ packaging: 'other' }))).rejects.toMatchObject({ code: 'NO_MEDIA_SINK' })
+      })
+
+      test('a registered transform wins over the built-in one, and loaded ones feed a raw sink from loc sources', async () => {
+        let sink: CollectingSink | undefined
+        const raw = collectingSink({ packaging: 'raw', setup: (k) => (sink = k) })
+        const player = await play(raw, testTransform({ name: 'decoder', takes: 'loc', makes: 'raw' }))
+
+        const upstream = (element: BaseElement) => element.pads.find((p) => p.direction === 'sink')!.peers[0]!.element
+        expect(sink!.pads.map((p) => definitionOf(p.peers[0]!.element)!.name)).toEqual(['decoder', 'decoder'])
+        expect(sink!.pads.map((p) => definitionOf(upstream(p.peers[0]!.element))!.name)).toEqual(['loc', 'loc'])
+        expect(player.state).toBe('ready')
+      })
+    })
+
+    describe('a track URL without a catalog', () => {
+      const TRACK = 'moqt://relay.example.com/app#msf:ns--video'
+      const videoProperties = [new VideoConfig(new Uint8Array([1])), new CodecString('avc1.42C01F')].map(
+        (p) => new UnknownTrackProperty(p.toKeyValuePair()),
+      )
+
+      /** Initialises a player of `url` into a LOC sink, the client answering its request with `respond`. */
+      async function prerolled(url: string, respond: FakeClient['respond']) {
+        fakes.restore()
+        const opened = Promise.withResolvers<void>()
+        fakes = fakeClients(() => opened.promise)
+
+        let sink: CollectingSink | undefined
+        const player = new MOQtailPlayer()
+          .source(url)
+          .sink(collectingSink({ packaging: 'loc', setup: (k) => (sink = k) }))
+        const types: StreamType[] = []
+        player.on('streamtypechange', (type) => types.push(type))
+
+        const init = player.init()
+        await flush()
+
+        const client = fakes.clients[0]!
+        client.respond = respond
+        opened.resolve()
+        return { player, init, client, types, sink: () => sink! }
+      }
+
+      test('is played live by the source that accepts its track properties, on the probe’s SUBSCRIBE', async () => {
+        const c = await prerolled(TRACK, () => ({ trackProperties: videoProperties }))
+        await c.init
+        c.client.last.push(mediaObject(1, 0, null, 'video'))
+        await flush()
+
+        expect([
+          c.player.sources.map((s) => definitionOf(s)!.name),
+          c.client.sent('subscribe').length,
+          c.types,
+        ]).toEqual([['loc'], 1, ['live']])
+        expect(
+          c
+            .sink()
+            .items()
+            .map((i) => i.type),
+        ).toEqual(['properties', 'packet'])
+
+        expect(c.player.mediaSources[0]!.getRenditions()[0]!.src).toBe(TRACK)
+        await c.player.destroy()
+      })
+
+      test('with a location range, is fetched on demand', async () => {
+        const c = await prerolled(`${TRACK}&location-range=2-4`, () => ({ trackProperties: videoProperties }))
+        await c.init
+
+        const [fetch] = c.client.sent<import('@/client/types').FetchOptions>('fetch')
+        expect([c.client.sent('subscribe'), fetch?.locationFilter?.startGroup, c.types]).toEqual([
+          [],
+          2n,
+          ['on-demand'],
+        ])
+        await c.player.destroy()
+      })
+
+      test('is accepted by the objects of its first group, which reach the pad before the rest', async () => {
+        const c = await prerolled(TRACK, () => ({}))
+        await flush()
+
+        // The config on the first object, the codec on the second
+        const config = [new VideoConfig(new Uint8Array([1])).toKeyValuePair()]
+        const codec = [new CodecString('avc1.42C01F').toKeyValuePair()]
+        c.client.last.push(mediaObject(1, 0, config, 'video'), mediaObject(1, 1, codec, 'video'))
+        await c.init
+        c.client.last.push(mediaObject(1, 2, null, 'video'))
+        await flush()
+
+        const packets = c
+          .sink()
+          .items()
+          .flatMap((i) => (i.type === 'packet' ? [i.packet.location.object] : []))
+        expect([c.player.sources.map((s) => definitionOf(s)!.name), packets]).toEqual([['loc'], [0n, 1n, 2n]])
+        await c.player.destroy()
+      })
+
+      test('that no source accepts by its first group rejects init and cancels the request', async () => {
+        const c = await prerolled(TRACK, () => ({}))
+        await flush()
+        c.client.last.push(mediaObject(1, 0, null, 'video'), mediaObject(2, 0, null, 'video'))
+        await expect(c.init).rejects.toMatchObject({ code: 'UNSUPPORTED_SOURCE' })
+        expect(c.client.sent('unsubscribe')).toEqual([0n])
+        await c.player.destroy()
+      })
     })
   })
 }

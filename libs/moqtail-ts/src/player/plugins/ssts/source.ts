@@ -752,7 +752,7 @@ if (import.meta.vitest) {
 
     // The pad carries what the child emits: LOCMAF tracks rebuilt into CMAF
     const { Locmaf } = await import('@/player/elements/locmaf')
-    const locmaf = cmafTrack('m1', { packaging: 'locmaf', locmafVersion: '0.3' })
+    const locmaf = cmafTrack('m1', { packaging: 'locmaf', packagingMetadata: { version: '0.4' } })
     const rebuilt = await sstsChain([[locmaf]], { child: Locmaf as unknown as typeof Cmaf })
     expect(rebuilt.source.pad.capabilities.map((cap) => cap.value)).toEqual(['cmaf', 'video'])
 

@@ -43,7 +43,7 @@ function keyValues(s: string): Record<string, string> {
 }
 
 // Keys each packaging defines for packagingMetadata (MSF 5.2.5); others are ignored
-const PACKAGING_METADATA_KEYS: Record<string, readonly string[]> = { loc: ['streamMapping'] }
+const PACKAGING_METADATA_KEYS: Record<string, readonly string[]> = { loc: ['streamMapping'], locmaf: ['version'] }
 
 const definedKeys = (packaging: string, record: Record<string, string>) =>
   Object.fromEntries(Object.entries(record).filter(([key]) => PACKAGING_METADATA_KEYS[packaging]?.includes(key)))
@@ -263,6 +263,9 @@ if (import.meta.vitest) {
       const other = v.parse(TrackSchema, { ...video, packaging: 'cmaf', namespace: 'a/b', packagingMetadata: 'x=1' })
       expect(other.namespace.fields.map((f) => f.toUtf8())).toEqual(['a', 'b'])
       expect(other.packagingMetadata).toEqual({})
+
+      const locmaf = v.parse(TrackSchema, { ...video, packaging: 'locmaf', packagingMetadata: 'version=0.4;x=1' })
+      expect(locmaf.packagingMetadata).toEqual({ version: '0.4' })
     })
 
     test('requires the MSF 5.2.4.1 fields per (packaging, role)', () => {

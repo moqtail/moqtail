@@ -74,7 +74,7 @@ The **playout sink** (`playout`) is what `.sink(canvas)` adds. It takes `raw` pa
 | --------------- | --------- | -------------------------------------- | ------------------------------------------------------------------------- |
 | `catalog`       | source    | the `catalog` track                    | no pad: it loads the other sources                                        |
 | `cmaf`          | source    | unencrypted CMAF video and audio       | a `cmaf` pad                                                              |
-| `locmaf`        | source    | unencrypted LOCMAF 0.3 video and audio | a `cmaf` pad, of rebuilt CMAF chunks; priority 90, so it wins over `cmaf` |
+| `locmaf`        | source    | unencrypted LOCMAF 0.4 video and audio | a `cmaf` pad, of rebuilt CMAF chunks; priority 90, so it wins over `cmaf` |
 | `loc`           | source    | unencrypted LOC video and audio        | a `loc` pad                                                               |
 | `mediatimeline` | source    | media timeline tracks                  | no pad: it maps media time, locations and wallclock time                  |
 | `saptimeline`   | source    | the CMSF SAP event timeline            | records, sent with the `timelineevent` event                              |

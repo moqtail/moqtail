@@ -17,7 +17,7 @@
 import { children, findBox } from '@/player/elements/cmaf/bmff'
 import { LocmafError } from './object'
 
-/** What chunk reconstruction takes from the CMAF Header (draft-einarsson-moq-locmaf-01 §6). */
+/** What chunk reconstruction takes from the CMAF Header (draft-einarsson-moq-locmaf-02 §6, §15.1). */
 export interface TrackDefaults {
   trackId: number
   /** The `trex` defaults. */
@@ -28,6 +28,8 @@ export interface TrackDefaults {
   /** `tenc.default_isProtected`, and its per-sample IV size. */
   isProtected: boolean
   perSampleIVSize: number
+  /** A `vide` handler and no `elst`, whose every trun is version 1 (§15.6). */
+  videoWithoutEditList: boolean
 }
 
 /** Bytes before the child boxes of a protected visual and audio sample entry (ISO 14496-12 12.1.3, 12.2.3). */
@@ -49,6 +51,8 @@ export function trackDefaults(init: Uint8Array): TrackDefaults {
   }
 
   const tenc = view(protection(moov))
+  const handler = findBox(moov, ['trak', 'mdia', 'hdlr'])?.subarray(8, 12)
+
   return {
     trackId: tkhd.getUint32(trackIdAt),
     sampleDescriptionIndex: trex.getUint32(8),
@@ -57,6 +61,8 @@ export function trackDefaults(init: Uint8Array): TrackDefaults {
     sampleFlags: trex.getUint32(20),
     isProtected: tenc !== undefined && tenc.byteLength >= 8 && tenc.getUint8(6) === 1,
     perSampleIVSize: tenc !== undefined && tenc.byteLength >= 8 ? tenc.getUint8(7) : 0,
+    videoWithoutEditList:
+      handler !== undefined && String.fromCharCode(...handler) === 'vide' && !findBox(moov, ['trak', 'edts', 'elst']),
   }
 }
 
@@ -86,6 +92,7 @@ if (import.meta.vitest) {
   const tenc = fullBox('tenc', 0, new Uint8Array([0, 0, 1, 8]), new Uint8Array(16))
   const encv = box('encv', new Uint8Array(78), box('avcC'), box('sinf', box('frma'), box('schi', tenc)))
   const stsd = fullBox('stsd', 0, u32(1), encv)
+  const hdlr = fullBox('hdlr', 0, u32(0), new TextEncoder().encode('vide'), new Uint8Array(13))
   const trak = (...children: Uint8Array[]) => box('trak', tkhd, box('mdia', box('minf', box('stbl', ...children))))
   const init = (...traks: Uint8Array[]) => box('moov', ...traks, box('mvex', trex))
 
@@ -96,8 +103,17 @@ if (import.meta.vitest) {
       sampleFlags: 0x2000000,
       isProtected: true,
       perSampleIVSize: 8,
+      videoWithoutEditList: false,
     })
     expect(trackDefaults(init(trak()))).toMatchObject({ ...defaults, isProtected: false, perSampleIVSize: 0 })
+  })
+
+  test('a video track without an edit list', () => {
+    const video = (...boxes: Uint8Array[]) =>
+      box('moov', box('trak', tkhd, ...boxes, box('mdia', hdlr)), box('mvex', trex))
+    const withElst = box('edts', fullBox('elst', 0, u32(0)))
+
+    expect([video(), video(withElst)].map((moov) => trackDefaults(moov).videoWithoutEditList)).toEqual([true, false])
   })
 
   test('a header with other than one trak, or without trex, is rejected', () => {

@@ -27,7 +27,7 @@ import { trackDefaults, type TrackDefaults } from './init'
 import { canonicalChunk } from './moof'
 import { LocmafError } from './object'
 
-/** CMAF init data and timing, with each object rebuilt into its CMAF chunk (draft-einarsson-moq-locmaf-01 §16). */
+/** CMAF init data and timing, with each object rebuilt into its CMAF chunk (draft-einarsson-moq-locmaf-02 §16). */
 export class LocmafSource extends CmafSource {
   readonly #references = new Map<string, Reference>()
   #defaults: { init: Uint8Array; defaults: TrackDefaults } | undefined
@@ -84,7 +84,7 @@ if (import.meta.vitest) {
     const uniform = locmafVectors().find((v) => v.name === 'uniform')!
     const [first, , third] = uniform.objects
     const init = { type: 'inline' as const, data: uniform.init }
-    const track = cmafTrack('v1', { packaging: 'locmaf', locmafVersion: '0.3', init })
+    const track = cmafTrack('v1', { packaging: 'locmaf', packagingMetadata: { version: '0.4' }, init })
 
     const c = await cmafChain([track], { element: Locmaf })
     const warnings: unknown[] = []

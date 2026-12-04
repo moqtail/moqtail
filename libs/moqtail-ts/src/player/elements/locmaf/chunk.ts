@@ -337,6 +337,16 @@ if (import.meta.vitest) {
   const at = (group: number, object: number) => new Location(group, object)
   const rejected = (reference: Reference, location: Location, payload: Uint8Array) =>
     expect(() => reference.decode(location, payload, defaults)).toThrow(LocmafError)
+  const header = (type: 2 | 3, ...values: (number | bigint)[]) => {
+    const block = new ByteBuffer()
+    for (const value of values) block.putVI(value)
+    const bytes = block.toUint8Array()
+
+    return new Uint8Array([type, bytes.length, ...bytes])
+  }
+  const zigzag = (value: bigint) => (value < 0n ? -2n * value - 1n : 2n * value)
+  const empty = (sequenceNumber: number | bigint) =>
+    header(2, Field.sampleCount, 0, Field.baseMediaDecodeTime, 0, Field.sequenceNumber, sequenceNumber)
 
   test('a delta needs the previous object of its group: not after a gap, a new group, or a rejection', () => {
     const reference = new Reference()
@@ -365,28 +375,43 @@ if (import.meta.vitest) {
   })
 
   test('a sample count past the bound is rejected before anything is allocated for it', () => {
-    const header = (count: number) => {
-      const block = new ByteBuffer()
-      for (const value of [Field.sampleCount, count, Field.baseMediaDecodeTime, 0]) block.putVI(value)
-      const bytes = block.toUint8Array()
-
-      return new Uint8Array([2, bytes.length, ...bytes])
-    }
+    const counted = (count: number) => header(2, Field.sampleCount, count, Field.baseMediaDecodeTime, 0)
 
     const unsized = { ...defaults, sampleSize: 0 }
-    expect(new Reference().decode(at(0, 0), header(2 ** 16), unsized)).toMatchObject({ mdat: new Uint8Array() })
-    expect(() => new Reference().decode(at(0, 0), header(2 ** 16 + 1), unsized)).toThrow(LocmafError)
+    expect(new Reference().decode(at(0, 0), counted(2 ** 16), unsized)).toMatchObject({ mdat: new Uint8Array() })
+    expect(() => new Reference().decode(at(0, 0), counted(2 ** 16 + 1), unsized)).toThrow(LocmafError)
   })
 
-  test('a sequence-number step outside 32 signed bits is rejected', () => {
+  test('a full header’s sequence number must fit 32 bits', () => {
+    expect(new Reference().decode(at(0, 0), empty(2n ** 32n - 1n), defaults)).toMatchObject({
+      sequenceNumber: 2 ** 32 - 1,
+    })
+    rejected(new Reference(), at(0, 0), empty(2n ** 32n))
+  })
+
+  test('a sequence-number step must fit 32 signed bits', () => {
+    const stepped = (step: bigint) => {
+      const reference = new Reference()
+      reference.decode(at(0, 0), empty(0), defaults)
+      return reference.decode(at(0, 1), header(3, Field.sequenceNumberStep, zigzag(step)), defaults)
+    }
+
+    expect(stepped(-(2n ** 31n))).toMatchObject({ sequenceNumber: 2 ** 31 })
+    expect(stepped(2n ** 31n - 1n)).toMatchObject({ sequenceNumber: 2 ** 31 - 1 })
+    expect(() => stepped(-(2n ** 31n) - 1n)).toThrow(LocmafError)
+    expect(() => stepped(2n ** 31n)).toThrow(LocmafError)
+  })
+
+  test('deleting field 20 sets the step back to 0', () => {
     const reference = new Reference()
-    reference.decode(at(0, 0), full!, defaults)
+    reference.decode(at(0, 0), empty(7), defaults)
 
-    const block = new ByteBuffer()
-    for (const value of [Field.sequenceNumberStep, 2n ** 32n]) block.putVI(value)
-    const header = block.toUint8Array()
+    const stepped = reference.decode(at(0, 1), header(3, Field.sequenceNumberStep, zigzag(3n)), defaults)
+    expect(stepped).toMatchObject({ sequenceNumber: 10 })
 
-    rejected(reference, at(0, 1), new Uint8Array([3, header.length, ...header]))
+    // Field 27 is a list: its length, then the deleted IDs
+    const deleted = reference.decode(at(0, 2), header(3, Field.deleted, 1, Field.sequenceNumberStep), defaults)
+    expect(deleted).toMatchObject({ sequenceNumber: 10 })
   })
 
   test('CENC fields on a track that isn’t protected are rejected', () => {

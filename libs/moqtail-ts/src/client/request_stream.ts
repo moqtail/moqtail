@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-import type { MoqtTransport } from './qmux/transport'
 import { decodeMessage, encodeMessage, isFirst } from '@/model/messages'
 import type { Message, MessageKind } from '@/model/messages'
 import { FrozenByteBuffer, ByteBuffer } from '@/model/common/byte_buffer'
 import { NotEnoughBytesError, ProtocolViolationError, TerminationError } from '@/model/error/error'
 import { TerminationCode } from '@/model/error/constant'
 import { StreamResetCode } from '@/model/error/stream_reset'
+import type { MoqtTransport } from '@/client/qmux/transport'
 import { asStreamResetError, isSessionClosed, streamResetReason } from '@/client/util/stream_reset'
 import { errorMessage } from '@/util/error'
 import { logger } from '@/util/logger'

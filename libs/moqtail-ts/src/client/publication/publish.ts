@@ -217,6 +217,24 @@ export class PublishPublication {
   }
 
   /**
+   * Closes the stream carrying `group`, if one is open.
+   */
+  async #closeGroupStream(group: bigint): Promise<void> {
+    await this.#lock.acquire()
+    try {
+      const stream = this.#streams.get(group)
+      if (stream) {
+        this.#streams.delete(group)
+        await stream.close()
+      }
+    } catch (err) {
+      logger.warn('publication/publish', 'error in closing stream: id, group, err', this.#id, group, err)
+    } finally {
+      await this.#lock.release()
+    }
+  }
+
+  /**
    * Publishes MOQT objects to the relay as they become available.
    * Handles stream creation, object writing, and stream closure.
    * @throws :{@link InternalError} If the track does not support live content.
@@ -310,41 +328,11 @@ export class PublishPublication {
           await this.#lock.release()
         }
 
-        // Nothing follows an end-of-group or end-of-track Object on this stream, so it
-        // closes now; otherwise it would idle until the next group, and a quiet track
-        // leaves it open long enough for the relay to time it out.
-        if (obj.isEndOfGroup() || obj.isEndOfTrack()) {
-          await this.#lock.acquire()
-          const stream = this.#streams.get(obj.location.group)
-          this.#streams.delete(obj.location.group)
-          await this.#lock.release()
-          await stream?.close().catch((err) => logger.warn('publication/publish', 'error in closing stream', err))
-        }
+        // Nothing follows on this stream; left open, a quiet track idles it into the relay's timeout
+        if (obj.isEndOfGroup() || obj.isEndOfTrack()) await this.#closeGroupStream(obj.location.group)
 
-        // Close previous group's stream if the group ID has incremented
         if (this.latestLocation && this.latestLocation.group !== obj.location.group) {
-          const prevGroup = this.latestLocation.group
-          try {
-            await this.#lock.acquire()
-            const prevStream = this.#streams.get(prevGroup)
-            if (prevStream) {
-              try {
-                await prevStream.close()
-              } catch (err) {
-                logger.warn('publication/publish', 'error in closing stream', prevGroup, err)
-              }
-              this.#streams.delete(prevGroup)
-            }
-            await this.#lock.release()
-          } catch (err) {
-            logger.warn(
-              'publication/publish',
-              'error in closing stream: id, latestLocation.group, err',
-              this.#id,
-              this.latestLocation.group,
-              err,
-            )
-          }
+          await this.#closeGroupStream(this.latestLocation.group)
         }
 
         await this.#lock.acquire()

@@ -42,8 +42,8 @@ import type {
   FetchHeader,
 } from '@/model'
 import type { MOQtailClient } from './client'
-import type { TransportMode } from './qmux/transport'
 import type { DataEvent } from './data_event'
+import type { TransportMode } from '@/client/qmux/transport'
 import type { FetchRequest } from '@/client/request/fetch'
 import type { PendingRequest } from '@/client/request/pending'
 import type { SubscribeRequest } from '@/client/request/subscribe'

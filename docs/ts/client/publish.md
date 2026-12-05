@@ -158,9 +158,33 @@ await client.disconnect()
 
 Closing the stream ends every subscription the client answered for the track, with PUBLISH_DONE and `TRACK_ENDED`. A push needs `publishDone()` too. It reports `TRACK_ENDED` unless you give another status code. `removeTrack()` only stops the client from answering new requests for the track.
 
+## Publish a data track
+
+For small messages such as chat or presence, `openDataTrack()` does the steps above for you. It registers the track and pushes it to the relay:
+
+```ts
+import { FullTrackName, isRequestError } from 'moqtail'
+
+const chat = await client.openDataTrack(FullTrackName.tryNew('my-app/room-1/alice', 'chat'))
+if (isRequestError(chat)) {
+  throw new Error(`Refused: ${chat.reasonPhrase}`)
+}
+
+chat.send(new TextEncoder().encode('hello'))
+```
+
+Each `send()` is a new group with one object, sent on its own stream. With `{ datagrams: true }`, each one goes as a datagram instead. Datagrams can be lost, but they don't open a stream per message. They need a client created with `enableDatagrams: true`. `priority` sets the publisher priority of every object, 128 unless you give another one.
+
+`close()` ends the track with PUBLISH_DONE and removes it. Calling it again does nothing:
+
+```ts
+await chat.close()
+```
+
 ## More information
 
 - [`MOQtailClient`](/ts/api/client/classes/MOQtailClient)
+- [`DataTrack`](/ts/api/client/classes/DataTrack) and [`DataTrackOptions`](/ts/api/client/interfaces/DataTrackOptions)
 - [`Track`](/ts/api/client/type-aliases/Track) and [`TrackSource`](/ts/api/client/interfaces/TrackSource)
 - [`LiveTrackSource`](/ts/api/client/classes/LiveTrackSource), [`StaticTrackSource`](/ts/api/client/classes/StaticTrackSource) and [`HybridTrackSource`](/ts/api/client/classes/HybridTrackSource)
 - [`RingBufferObjectCache`](/ts/api/client/classes/RingBufferObjectCache) and [`MemoryObjectCache`](/ts/api/client/classes/MemoryObjectCache)

@@ -43,6 +43,8 @@ export interface BufferController {
   detach(): void
   /** Seconds kept behind `currentTime`; replaces the sink's own `backBuffer` while attached. */
   backBuffer?(): number
+  /** The latency to hold when the catalog sets none, in seconds. Setting it applies while playing. */
+  targetLatency?: number
 }
 
 /**

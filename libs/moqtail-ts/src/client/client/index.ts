@@ -15,3 +15,5 @@
  */
 
 export { MOQtailClient } from './client'
+export { DataTrack } from './data_track'
+export type { DataTrackOptions } from './data_track'

@@ -22,6 +22,7 @@
 
 import { CustomVideoElement } from 'custom-media-element'
 import { MediaTracksMixin } from 'media-tracks'
+import type { VideoRendition } from 'media-tracks'
 import { abr } from '@moqtail/plugin-abr'
 import {
   liveBuffer,
@@ -29,6 +30,7 @@ import {
   PlayerError,
   type MOQtailPlayerOptions,
   type PlayerErrorCategory,
+  type PlayerEvents,
   type StreamType,
 } from '@/player'
 import { Renditions } from './renditions'
@@ -43,6 +45,8 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
     return CustomVideoElement.getTemplateHTML(rest)
   }
 
+  /** What `on()` added, given to each new player. */
+  readonly #listeners = new Map<keyof PlayerEvents, Set<PlayerEvents[keyof PlayerEvents]>>()
   #config: MOQtailPlayerOptions | undefined
   #player: MOQtailPlayer | undefined
   #renditions: Renditions | undefined
@@ -78,8 +82,32 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
     return this.#player
   }
 
+  /**
+   * Listens to the player of the current `src` and of every later one. A replaced player's events,
+   * its teardown included, don't reach `listener`.
+   */
+  on<K extends keyof PlayerEvents & string>(event: K, listener: PlayerEvents[K]): void {
+    const listeners = this.#listeners.get(event) ?? new Set()
+    listeners.add(listener)
+    this.#listeners.set(event, listeners)
+    this.#player?.on(event, listener)
+  }
+
+  off<K extends keyof PlayerEvents & string>(event: K, listener: PlayerEvents[K]): void {
+    this.#listeners.get(event)?.delete(listener)
+    this.#player?.off(event, listener)
+  }
+
   get streamType(): StreamType {
     return this.#streamType
+  }
+
+  /**
+   * The video rendition playing now, which `selected` doesn't tell: it marks the renditions ABR may
+   * pick. `videoRenditions` fires `activechange` when it changes.
+   */
+  get activeVideoRendition(): VideoRendition | undefined {
+    return this.#renditions?.activeVideo()
   }
 
   /** Proposal 0007: where the live edge starts, in seconds; `NaN` on demand. */
@@ -136,6 +164,20 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
     return this.#error
   }
 
+  /** As on `<video>`: custom-media-element would reflect `crossorigin` as a boolean, `false` when absent */
+  override get crossOrigin(): string | null {
+    return this.getAttribute('crossorigin')
+  }
+
+  override set crossOrigin(value: string | null) {
+    if (value === null) {
+      this.removeAttribute('crossorigin')
+      return
+    }
+
+    this.setAttribute('crossorigin', value)
+  }
+
   /** The inner video's `error` is left out: the sink recovers from those, and fatal ones arrive through the player. */
   override handleEvent(event: Event): void {
     if (event.type !== 'error') super.handleEvent(event)
@@ -164,6 +206,7 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
     }
 
     this.#player = player
+    this.#listen(player, 'on')
     this.#renditions = new Renditions(this, player)
     player.on('error', (error) => this.#fail(error))
     player.on('streamtypechange', (type) => this.#setStreamType(type))
@@ -206,7 +249,17 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
     this.#error = null
     this.#setStreamType('unknown')
 
-    if (player) this.#destroyed = player.destroy().catch(() => {}) // destroy() is callable in any state
+    if (!player) return
+
+    this.#listen(player, 'off')
+    this.#destroyed = player.destroy().catch(() => {}) // destroy() is callable in any state
+  }
+
+  #listen(player: MOQtailPlayer, how: 'on' | 'off'): void {
+    for (const [event, listeners] of this.#listeners) {
+      // `on()` filed each listener under its own event
+      for (const listener of listeners) player[how](event, listener as never)
+    }
   }
 
   get #dvrRange(): { start: number; end: number } | undefined {

@@ -113,6 +113,9 @@ describe('component', () => {
     expect(renditions.length).toBeGreaterThan(1)
     for (const r of renditions) expect(r.src).toMatch(/#msf:[^&]+$/) // no fragment parameters
     expect([...el.audioRenditions].length).toBe(1)
+    const playing = el.player!.mediaSources.flatMap((s) => s.getRenditions()).find((r) => r.active && r.width)
+    expect(playing).toBeDefined()
+    expect(el.activeVideoRendition?.id).toBe(playing?.id)
 
     // None selected is automatic; a single selection is a manual switch, which detaches the ABR controller
     expect(el.videoRenditions.selectedIndex).toBe(-1)
@@ -187,6 +190,35 @@ describe('component', () => {
     el.removeAttribute('src')
     expect(el.player).toBeUndefined()
     await until(() => reloaded.state === 'destroyed', 'the old player destroyed')
+  })
+
+  test('crossOrigin reflects its attribute as a string, and null when absent', () => {
+    const el = create()
+    expect(el.crossOrigin).toBeNull()
+    el.crossOrigin = 'anonymous'
+    expect(el.getAttribute('crossorigin')).toBe('anonymous')
+    el.setAttribute('crossorigin', '')
+    expect(el.crossOrigin).toBe('')
+    el.crossOrigin = null
+    expect(el.hasAttribute('crossorigin')).toBe(false)
+  })
+
+  test('on() follows each new player and never hears a replaced one; off() stops it', () => {
+    const el = create({ preload: 'none' })
+    const states: string[] = []
+    const listener = (state: string) => states.push(state)
+    el.on('statechange', listener)
+
+    el.src = ch07.uri()
+    const first = el.player!
+    first.emit('statechange', 'connecting', 'idle')
+    el.src = ch07.uri('x=1')
+    first.emit('statechange', 'error', 'connecting')
+    el.player!.emit('statechange', 'ready', 'connecting')
+    el.off('statechange', listener)
+    el.player!.emit('statechange', 'playing', 'ready')
+
+    expect(states).toEqual(['connecting', 'ready'])
   })
 
   test('an empty config.plugins installs no plugins, not the defaults', () => {

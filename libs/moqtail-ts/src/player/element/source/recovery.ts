@@ -129,7 +129,7 @@ export class Recovery {
   /** Plays until no rendition is left or the source is destroyed. After the `eos`, a seek plays again. */
   async run(): Promise<void> {
     const { signal } = this.#context
-    const maxFailures = this.#context.player.options.client?.reconnectAttempts ?? DEFAULT_RECONNECT_ATTEMPTS
+    const maxFailures = this.#context.player.options.reconnectAttempts ?? DEFAULT_RECONNECT_ATTEMPTS
     let failures = 0
     let ready = this.#ready
 

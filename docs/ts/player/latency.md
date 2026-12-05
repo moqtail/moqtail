@@ -85,6 +85,16 @@ video.config = { plugins: [liveBuffer({ targetLatency: 2 }), abr()] }
 video.src = 'moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog'
 ```
 
+To change the target while a live stream plays, set `targetLatency` on the player's buffer controller. It applies from the next `timeupdate`, and a value that isn't above 0 throws a `TypeError`. `bufferController` is `undefined` until a live stream plays, and each new source gets a new player, so with `<moqtail-video>` update `config` too:
+
+```ts
+const buffer = video.player?.bufferController
+if (buffer) buffer.targetLatency = 3
+video.config = { plugins: [liveBuffer({ targetLatency: 3 }), abr()] }
+```
+
+A target in the catalog still wins over this one.
+
 ## Play at the lowest latency on a canvas
 
 The canvas sink plays live LOC tracks, decoded with WebCodecs. This setup holds about 250 ms:

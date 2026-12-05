@@ -117,15 +117,15 @@ video.videoRenditions.addEventListener('activechange', () => {
 
 ## Use the player behind it
 
-`video.player` is the `MOQtailPlayer` for the current `src`. It is `undefined` without a `src`, or when the element could not build a player, which it reports with `error`. The element builds the player when `src` is set, so you can listen to it right after:
+`video.player` is the `MOQtailPlayer` for the current `src`. It is `undefined` without a `src`, or when the element could not build a player, which it reports with `error`.
+
+Every new `src` gets a new player. To listen to the player whatever the `src`, use `video.on()` and `video.off()`. They take the player's events, and a listener stays on each new player. A replaced player's events don't reach it, not even while that player shuts down:
 
 ```ts
+video.on('statechange', (state) => console.log(state))
+video.on('renditionchange', (_source, rendition) => console.log('now playing', rendition.id))
 video.src = 'moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog'
-video.player?.on('statechange', (state) => console.log(state))
-video.player?.on('renditionchange', (_source, rendition) => console.log('now playing', rendition.id))
 ```
-
-Every new `src` gets a new player, so add your listeners again after each one.
 
 ## Listen for events
 

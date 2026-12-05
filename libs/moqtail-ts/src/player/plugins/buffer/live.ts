@@ -126,7 +126,17 @@ export class LiveBufferController implements BufferController {
   #following = true
 
   constructor(config: Required<LiveBufferConfig>) {
-    this.#config = config
+    this.#config = { ...config }
+  }
+
+  get targetLatency(): number {
+    return this.#config.targetLatency
+  }
+
+  /** @throws TypeError unless above 0 */
+  set targetLatency(value: number) {
+    checkTargetLatency(value)
+    this.#config.targetLatency = value
   }
 
   attach(player: MOQtailPlayer, sink: MediaSinkElement): void {
@@ -223,6 +233,10 @@ export class LiveBufferController implements BufferController {
   }
 }
 
+export function checkTargetLatency(value: number): void {
+  if (!(value > 0 && value < Infinity)) throw new TypeError('targetLatency must be a positive number')
+}
+
 function targetsOf(track: CatalogTrack): Omit<BufferState, 'forward' | 'latency'> {
   const seconds = (ms: number | undefined) => (ms === undefined ? undefined : ms / 1000)
   return {
@@ -273,6 +287,15 @@ if (import.meta.vitest) {
     expect(rate({ forward: 3, latency: 3, target: 4, max: 2.5 })).toEqual({ rate: 1.1 })
     expect(rate({ forward: 3, latency: 5, target: undefined })).toEqual({ rate: 1 })
     expect(rate({ forward: 3, latency: 3, target: undefined, max: 2 })).toEqual({ rate: 1.1 })
+  })
+
+  test('targetLatency can be set at any time, and rejects what the config would', () => {
+    const controller = new LiveBufferController({ ...LIVE_BUFFER_DEFAULTS })
+    controller.targetLatency = 2.5
+    expect(controller.targetLatency).toBe(2.5)
+    expect(() => (controller.targetLatency = 0)).toThrow(TypeError)
+    expect(controller.targetLatency).toBe(2.5)
+    expect(LIVE_BUFFER_DEFAULTS.targetLatency).toBe(1)
   })
 
   test('the config replaces each default', () => {

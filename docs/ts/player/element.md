@@ -107,6 +107,14 @@ video.videoRenditions.selectedIndex = -1
 
 No selected rendition means automatic switching. Where nothing switches automatically, as in a VOD stream, the playing rendition shows as selected. [Control adaptive bitrate](/ts/player/abr#pick-a-rendition-by-hand) has the details.
 
+`video.activeVideoRendition` is the video rendition playing now, or `undefined` before one plays. `videoRenditions` fires `activechange` when it changes:
+
+```ts
+video.videoRenditions.addEventListener('activechange', () => {
+  console.log('Playing', video.activeVideoRendition?.id)
+})
+```
+
 ## Use the player behind it
 
 `video.player` is the `MOQtailPlayer` for the current `src`. It is `undefined` without a `src`, or when the element could not build a player, which it reports with `error`. The element builds the player when `src` is set, so you can listen to it right after:

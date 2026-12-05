@@ -4,7 +4,7 @@ description: Open a MOQT session to a relay with MOQtailClient, set its options,
 
 # Connect to a relay
 
-Every subscription, fetch and publication goes through a `MOQtailClient`: one WebTransport session to one relay. Open it first. If you only want to play a stream, [`MOQtailPlayer`](/ts/player/player) opens the session for you.
+Every subscription, fetch and publication goes through a `MOQtailClient`: one session to one relay, over WebTransport or, where that can't connect, WebSocket. Open it first. If you only want to play a stream, [`MOQtailPlayer`](/ts/player/player) opens the session for you.
 
 The examples import from the `moqtail` package. To add it to a project, see [Install the library](/ts/install).
 
@@ -91,6 +91,27 @@ const client = new MOQtailClient({
 })
 ```
 
+## Choose the transport
+
+By default, `init()` tries WebTransport first. When the runtime has no `WebTransport`, or the session isn't ready within 3 seconds, it opens MoQ over WebSocket instead. That carries the same streams and datagrams over TCP with [QMux](https://datatracker.ietf.org/doc/draft-ietf-quic-qmux/), so it also works on networks that block UDP. The relay needs its [WebSocket listener](/relay/configure#accept-websocket-clients) turned on for it.
+
+To pin one transport, or to wait longer for WebTransport, set `transport` and `webTransportTimeoutMs`:
+
+```ts
+const client = new MOQtailClient({
+  url: 'moqt://localhost:4433',
+  transport: 'auto', // or 'webtransport' or 'websocket'
+  webTransportTimeoutMs: 5000,
+})
+await client.init()
+console.log(client.transportKind) // 'webtransport' or 'websocket'
+```
+
+- The WebSocket URL is the `https://` URL with `wss://` in its place, so `moqt://localhost:4433` opens `wss://localhost:4433`.
+- The client offers `moqt-22` as the WebSocket subprotocol, also prefixed as `qmux-02.moqt-22`.
+- `serverCertificateHashes` applies to WebTransport only. Over WebSocket the browser must trust the relay's certificate itself.
+- With `transport: 'webtransport'`, `init()` fails instead of falling back.
+
 ## Set the other options
 
 | Option                          | Default | What it does                                                                                                                                   |
@@ -162,6 +183,7 @@ await client.disconnect()
 
 - [`MOQtailClient`](/ts/api/client/classes/MOQtailClient)
 - [`MOQtailClientOptions`](/ts/api/client/type-aliases/MOQtailClientOptions)
+- [`TransportMode`](/ts/api/client/type-aliases/TransportMode)
 - [`ClientEvents`](/ts/api/client/interfaces/ClientEvents)
 - [`SetupOptions`](/ts/api/model/interfaces/SetupOptions)
 - [`AuthorizationToken`](/ts/api/model/type-aliases/AuthorizationToken)

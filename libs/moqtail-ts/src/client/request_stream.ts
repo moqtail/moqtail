@@ -20,6 +20,7 @@ import { FrozenByteBuffer, ByteBuffer } from '@/model/common/byte_buffer'
 import { NotEnoughBytesError, ProtocolViolationError, TerminationError } from '@/model/error/error'
 import { TerminationCode } from '@/model/error/constant'
 import { StreamResetCode } from '@/model/error/stream_reset'
+import type { MoqtTransport } from '@/client/qmux/transport'
 import { asStreamResetError, isSessionClosed, streamResetReason } from '@/client/util/stream_reset'
 import { errorMessage } from '@/util/error'
 import { logger } from '@/util/logger'
@@ -75,7 +76,7 @@ export class RequestStream {
    * Table 5 marks `First`; those are the only ones allowed to open a request stream.
    */
   static async open(
-    webTransport: WebTransport,
+    webTransport: MoqtTransport,
     first: Message,
     events?: Emitter<ClientEvents>,
   ): Promise<RequestStream> {

@@ -15,6 +15,7 @@
  */
 
 import { ControlRecvStream, ControlSendStream, ControlStream } from '@/client/control_stream'
+import { DEFAULT_WEBTRANSPORT_TIMEOUT_MS, openTransport } from '@/client/qmux/transport'
 import { SubscribeRequest } from '@/client/request/subscribe'
 import { isSessionClosed } from '@/client/util/stream_reset'
 import { DEFAULT_MAX_FILTER_RANGES } from '@/client/types'
@@ -94,7 +95,7 @@ export class Session {
   }
 }
 
-/** Opens the WebTransport session and runs the SETUP handshake. */
+/** Opens the WebTransport or WebSocket session and runs the SETUP handshake. */
 export async function openSession(session: Session): Promise<void> {
   const { client, options } = session
 
@@ -110,9 +111,15 @@ export async function openSession(session: Session): Promise<void> {
 
   try {
     const { transportUrl } = resolveTransportUrl(options.url)
-    client.webTransport = new WebTransport(transportUrl, transportOptions)
-
-    await client.webTransport.ready
+    const opened = await openTransport(
+      transportUrl,
+      transportOptions,
+      options.transport ?? 'auto',
+      options.webTransportTimeoutMs ?? DEFAULT_WEBTRANSPORT_TIMEOUT_MS,
+    )
+    client.webTransport = opened.transport
+    client.transportKind = opened.kind
+    logger.log('MOQtailClient', `Connected over ${opened.kind}`)
 
     if (options.dataStreamTimeoutMs) client.dataStreamTimeoutMs = options.dataStreamTimeoutMs
     if (options.controlStreamTimeoutMs) client.controlStreamTimeoutMs = options.controlStreamTimeoutMs

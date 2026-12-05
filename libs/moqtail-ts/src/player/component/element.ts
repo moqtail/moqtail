@@ -22,6 +22,7 @@
 
 import { CustomVideoElement } from 'custom-media-element'
 import { MediaTracksMixin } from 'media-tracks'
+import type { VideoRendition } from 'media-tracks'
 import { abr } from '@moqtail/plugin-abr'
 import {
   liveBuffer,
@@ -80,6 +81,14 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
 
   get streamType(): StreamType {
     return this.#streamType
+  }
+
+  /**
+   * The video rendition playing now, which `selected` doesn't tell: it marks the renditions ABR may
+   * pick. `videoRenditions` fires `activechange` when it changes.
+   */
+  get activeVideoRendition(): VideoRendition | undefined {
+    return this.#renditions?.activeVideo()
   }
 
   /** Proposal 0007: where the live edge starts, in seconds; `NaN` on demand. */

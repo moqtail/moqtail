@@ -113,6 +113,9 @@ describe('component', () => {
     expect(renditions.length).toBeGreaterThan(1)
     for (const r of renditions) expect(r.src).toMatch(/#msf:[^&]+$/) // no fragment parameters
     expect([...el.audioRenditions].length).toBe(1)
+    const playing = el.player!.mediaSources.flatMap((s) => s.getRenditions()).find((r) => r.active && r.width)
+    expect(playing).toBeDefined()
+    expect(el.activeVideoRendition?.id).toBe(playing?.id)
 
     // None selected is automatic; a single selection is a manual switch, which detaches the ABR controller
     expect(el.videoRenditions.selectedIndex).toBe(-1)

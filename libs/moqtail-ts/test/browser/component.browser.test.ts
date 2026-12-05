@@ -203,6 +203,24 @@ describe('component', () => {
     expect(el.hasAttribute('crossorigin')).toBe(false)
   })
 
+  test('on() follows each new player and never hears a replaced one; off() stops it', () => {
+    const el = create({ preload: 'none' })
+    const states: string[] = []
+    const listener = (state: string) => states.push(state)
+    el.on('statechange', listener)
+
+    el.src = ch07.uri()
+    const first = el.player!
+    first.emit('statechange', 'connecting', 'idle')
+    el.src = ch07.uri('x=1')
+    first.emit('statechange', 'error', 'connecting')
+    el.player!.emit('statechange', 'ready', 'connecting')
+    el.off('statechange', listener)
+    el.player!.emit('statechange', 'playing', 'ready')
+
+    expect(states).toEqual(['connecting', 'ready'])
+  })
+
   test('an empty config.plugins installs no plugins, not the defaults', () => {
     const el = create({ preload: 'none' }, { plugins: [] })
     el.src = ch07.uri()

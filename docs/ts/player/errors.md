@@ -198,10 +198,10 @@ const video = document.querySelector<MOQtailVideoElement>('moqtail-video')!
 video.addEventListener('error', () => {
   console.error(video.error?.code, video.error?.message)
 })
-video.player?.on('warning', (warning) => console.warn(warning.code, warning.message))
+video.on('warning', (warning) => console.warn(warning.code, warning.message))
 ```
 
-`video.player` is the player of the current source, for its states, warnings and reconnect events. Setting a new `src` creates a new player, so add your listeners again.
+`video.on()` listens to the player of the current source, for its states, warnings and reconnect events, and keeps listening when a new `src` creates a new player.
 
 ## More information
 

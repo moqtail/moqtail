@@ -31,7 +31,7 @@ import type { TrackProperty } from '@/model/property/track_property'
 import { errorMessage } from '@/util/error'
 import { logger } from '@/util/logger'
 import { claimTrackAlias } from './aliases'
-import { closeNamespaceRequestStream, closeRequestStream, openRequestStream } from './request_streams'
+import { closeNamespaceRequestStream, closeRequestStream, failRequest, openRequestStream } from './request_streams'
 import { closeSession } from './session'
 import type { Session } from './session'
 
@@ -57,10 +57,12 @@ export async function publish(
   const { client } = session
 
   session.ensureActive()
+  const requestId = session.nextRequestId()
+
   try {
     const msg: Publish = {
       kind: 'publish',
-      requestId: session.nextRequestId(),
+      requestId,
       fullTrackName,
       trackAlias,
       parameters: { ...parameters, forward },
@@ -84,8 +86,7 @@ export async function publish(
 
     return { requestId: msg.requestId, trackAlias }
   } catch (error) {
-    await closeSession(session, new InternalError('MOQtailClient.publish', errorMessage(error)))
-    throw error
+    return failRequest(session, requestId, 'MOQtailClient.publish', error)
   }
 }
 
@@ -165,10 +166,12 @@ export async function publishNamespace(
   const { client } = session
 
   session.ensureActive()
+  const requestId = session.nextRequestId()
+
   try {
     const msg: PublishNamespace = {
       kind: 'publishNamespace',
-      requestId: session.nextRequestId(),
+      requestId,
       trackNamespace,
       parameters,
     }
@@ -191,8 +194,7 @@ export async function publishNamespace(
 
     return response
   } catch (error) {
-    await closeSession(session, new InternalError('MOQtailClient.publishNamespace', errorMessage(error)))
-    throw error
+    return failRequest(session, requestId, 'MOQtailClient.publishNamespace', error)
   }
 }
 

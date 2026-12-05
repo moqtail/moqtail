@@ -141,9 +141,14 @@ export class MockBidiStream {
     this.#peer.enqueue(encodeMessage(msg))
   }
 
-  /** Errors the receive side, as a closing session does. */
+  /** Errors the receive side, as a closing session or a peer reset does. */
   fail(reason: unknown): void {
     this.#peer.error(reason)
+  }
+
+  /** Ends the receive side, as the peer's FIN does. */
+  finish(): void {
+    this.#peer.close()
   }
 
   /** Everything the client has written to this stream so far. */

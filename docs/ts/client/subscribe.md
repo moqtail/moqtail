@@ -41,7 +41,7 @@ When the relay refuses, `subscribe()` returns its `RequestError`, with an `error
 - `stream`, a `ReadableStream` of `MoqtObject`s.
 - `done`, a promise for the PUBLISH_DONE that ends the subscription.
 
-`subscribe()` throws when the client is not connected or the session fails. A session failure also closes the client.
+`subscribe()` throws a `RequestClosedError` when the relay closes or resets the request without answering it. Only that request failed, and the session stays up. It throws other errors when the client is not connected or the session fails. A session failure also closes the client.
 
 The options:
 
@@ -230,3 +230,4 @@ The result is a `RequestError` or a new `SubscribeResult`, whose `stream` and `d
 - [`MoqtObject`](/ts/api/model/classes/MoqtObject)
 - [`MessageParameters`](/ts/api/model/interfaces/MessageParameters)
 - [`RequestError`](/ts/api/model/interfaces/RequestError)
+- [`RequestClosedError`](/ts/api/model/classes/RequestClosedError)

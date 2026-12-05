@@ -51,6 +51,8 @@ import type { TrackProperty } from '@/model/property/track_property'
 import { Emitter } from '@/util/emitter'
 import { setLogEnabledModules, setLogLevel } from '@/util/logger'
 import type { LogLevel } from '@/util/logger'
+import { openDataTrack } from './data_track'
+import type { DataTrack, DataTrackOptions } from './data_track'
 import { fetch, fetchCancel } from './fetch'
 import { subscribeNamespace, subscribeTracks, trackStatus, unsubscribeNamespace } from './namespace'
 import {
@@ -785,6 +787,26 @@ export class MOQtailClient extends Emitter<ClientEvents> {
     trackProperties?: TrackProperty[],
   ): Promise<RequestError | { requestId: bigint; trackAlias: bigint }> {
     return publish(this.#session, fullTrackName, forward, trackAlias, parameters, trackProperties)
+  }
+
+  /**
+   * Publishes a track you feed one payload at a time, for small messages such as chat or presence.
+   * Each {@link DataTrack.send} is a new group with one object, sent on its own stream, or as a
+   * datagram with `datagrams: true`.
+   *
+   * @returns The relay's `RequestError` when it refuses the PUBLISH.
+   * @throws MOQtailError If the client is destroyed, or `datagrams` is set and datagrams are not started.
+   *
+   * @example
+   * ```ts
+   * const chat = await client.openDataTrack(FullTrackName.tryNew('my-app/room-1/alice', 'chat'))
+   * if (isRequestError(chat)) throw new Error(chat.reasonPhrase)
+   * chat.send(new TextEncoder().encode('hello'))
+   * await chat.close()
+   * ```
+   */
+  openDataTrack(fullTrackName: FullTrackName, options?: DataTrackOptions): Promise<DataTrack | RequestError> {
+    return openDataTrack(this.#session, fullTrackName, options)
   }
 
   /**

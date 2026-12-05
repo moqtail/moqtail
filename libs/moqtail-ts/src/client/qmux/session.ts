@@ -14,19 +14,19 @@
  * limitations under the License.
  */
 
+import { logger } from '@/util/logger'
 import {
   DEFAULT_MAX_RECORD_SIZE,
-  type Frame,
   QmuxErrorCode,
   QmuxProtocolError,
   STREAM_HEADER_MAX,
-  type TransportParams,
+  STREAM_OFF_LEN,
   Writer,
   decodeRecord,
   encodeFrame,
   varintLength,
 } from './codec'
-import { logger } from '@/util/logger'
+import type { Frame, OutFrame, TransportParams } from './codec'
 
 /**
  * A QMux connection over anything that carries whole records: QUIC-style streams, flow
@@ -35,7 +35,6 @@ import { logger } from '@/util/logger'
  * `libs/moqtail-rs/src/transport/qmux/session.rs`.
  */
 
-/** What a session needs from the socket under it. */
 export interface RecordSocket {
   send(record: Uint8Array): void
   /** Bytes handed to `send` and not yet written to the network. */
@@ -43,46 +42,9 @@ export interface RecordSocket {
   close(): void
 }
 
-/** Receive window per stream, and for the whole connection. */
-const STREAM_WINDOW = 1 << 20
-const CONN_WINDOW = 16 << 20
-/** Unsent bytes a stream may queue before `write` waits. */
-const SEND_QUEUE_LIMIT = 256 * 1024
-/** Bytes left in the socket's own buffer before we stop handing it records. Keeping it
- * shallow keeps unsent data in our queues, where resets and priorities still apply. */
-const SOCKET_BUFFER_LIMIT = 256 * 1024
-const DATAGRAM_QUEUE = 64
-const PING_INTERVAL_MS = 5000
-const IDLE_TIMEOUT_MS = 30000
+type QmuxCloseInfo = { closeCode: number; reason: string }
 
-export type QmuxConfig = { maxStreamsBidi: number; maxStreamsUni: number }
-const DEFAULT_CONFIG: QmuxConfig = { maxStreamsBidi: 100, maxStreamsUni: 1000 }
-
-/** A peer reset or stop, shaped like a `WebTransportError` so existing handling reads it. */
-export class QmuxStreamError extends Error {
-  readonly source = 'stream'
-  constructor(readonly streamErrorCode: number) {
-    super(`stream reset with code ${streamErrorCode}`)
-    this.name = 'QmuxStreamError'
-  }
-}
-
-/** The session ended under a read or write, shaped like a `WebTransportError`. */
-export class QmuxSessionError extends Error {
-  readonly source = 'session'
-  constructor(message: string) {
-    super(message)
-    this.name = 'QmuxSessionError'
-  }
-}
-
-export type QmuxCloseInfo = { closeCode: number; reason: string }
-
-/** The numeric code a reset or stop reason carries; 0 when it carries none. */
-function codeOf(reason: unknown): number {
-  const code = (reason as { streamErrorCode?: unknown } | null | undefined)?.streamErrorCode
-  return typeof code === 'number' ? code : 0
-}
+type QmuxBidiStream = { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> }
 
 type SendHalf = {
   queue: Uint8Array[]
@@ -121,38 +83,38 @@ type RecvHalf = {
 
 type Stream = { send: SendHalf | undefined; recv: RecvHalf | undefined }
 
-const sendHalf = (max: number, priority = 0): SendHalf => ({
-  queue: [],
-  queued: 0,
-  offset: 0,
-  max,
-  fin: 'open',
-  reset: undefined,
-  stopped: undefined,
-  priority,
-  blockedAt: undefined,
-  waiters: [],
-  controller: undefined,
-})
+const STREAM_WINDOW = 1 << 20
+const CONN_WINDOW = 16 << 20
+const MAX_STREAMS_BIDI = 100
+const MAX_STREAMS_UNI = 1000
+/** Unsent bytes a stream may queue before `write` waits. */
+const SEND_QUEUE_LIMIT = 256 * 1024
+/** Bytes left in the socket's own buffer before we stop handing it records. Keeping it
+ * shallow keeps unsent data in our queues, where resets and priorities still apply. */
+const SOCKET_BUFFER_LIMIT = 256 * 1024
+const DATAGRAM_QUEUE = 64
+const PING_INTERVAL_MS = 5000
+const IDLE_TIMEOUT_MS = 30000
 
-const recvHalf = (window: number): RecvHalf => ({
-  chunks: [],
-  received: 0,
-  consumed: 0,
-  max: window,
-  window,
-  fin: undefined,
-  reset: undefined,
-  stopped: false,
-  closed: false,
-  wake: undefined,
-  controller: undefined,
-})
+/** A peer reset or stop, shaped like a `WebTransportError` so existing handling reads it. */
+class QmuxStreamError extends Error {
+  readonly source = 'stream'
 
-const sendDone = (s: SendHalf) => s.reset !== undefined || s.fin === 'sent'
-const recvDone = (r: RecvHalf) => r.reset !== undefined || r.stopped || r.closed
+  constructor(readonly streamErrorCode: number) {
+    super(`stream reset with code ${streamErrorCode}`)
+    this.name = 'QmuxStreamError'
+  }
+}
 
-export type QmuxBidiStream = { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> }
+/** The session ended under a read or write, shaped like a `WebTransportError`. */
+class QmuxSessionError extends Error {
+  readonly source = 'session'
+
+  constructor(message: string) {
+    super(message)
+    this.name = 'QmuxSessionError'
+  }
+}
 
 export class QmuxSession {
   readonly ready: Promise<void>
@@ -164,27 +126,31 @@ export class QmuxSession {
     writable: WritableStream<Uint8Array>
     createWritable(): WritableStream<Uint8Array>
   }
-  /** Last measured round-trip time, from QX_PING. */
-  rttMs: number | undefined
-
   readonly #socket: RecordSocket
   readonly #isClient: boolean
   readonly #local: TransportParams
+  readonly #ready = Promise.withResolvers<void>()
+  readonly #closed = Promise.withResolvers<QmuxCloseInfo>()
+  readonly #streams = new Map<number, Stream>()
+  readonly #creditDirty = new Set<number>()
+  readonly #control: OutFrame[] = []
+  readonly #datagramsOut: Uint8Array[] = []
+  /** Reused for every record, so its buffer grows once. */
+  readonly #record = new Writer()
+  readonly #keepalive: ReturnType<typeof setInterval>
+
   #peer: TransportParams | undefined
   #paramsSent = false
-
   #nextBidi = 0
   #nextUni = 0
   #peerMaxBidi = 0
   #peerMaxUni = 0
   #peerOpenedBidi = 0
   #peerOpenedUni = 0
-  #localMaxBidi: number
-  #localMaxUni: number
+  #localMaxBidi = MAX_STREAMS_BIDI
+  #localMaxUni = MAX_STREAMS_UNI
   #maxStreamsDirty = { bidi: false, uni: false }
   #openWaiters: Array<() => void> = []
-
-  readonly #streams = new Map<number, Stream>()
   #sendMaxData = 0
   #sentData = 0
   #dataBlockedAt: number | undefined
@@ -192,138 +158,136 @@ export class QmuxSession {
   #recvData = 0
   #consumedData = 0
   #maxDataDirty = false
-  readonly #creditDirty = new Set<number>()
-
-  readonly #control: Frame[] = []
-  readonly #datagramsOut: Uint8Array[] = []
   #close: QmuxCloseInfo | undefined
   #rrCursor = -1
   #pumpScheduled = false
   #retryTimer: ReturnType<typeof setTimeout> | undefined
-  #keepalive: ReturnType<typeof setInterval> | undefined
   #pingSeq = 0
-  #pingSent: { seq: number; at: number } | undefined
   #lastRx = Date.now()
-
   #incomingBidi!: ReadableStreamDefaultController<QmuxBidiStream>
   #incomingUni!: ReadableStreamDefaultController<ReadableStream<Uint8Array>>
-  #datagramsIn!: ReadableStreamDefaultController<Uint8Array>
-  #resolveReady!: () => void
-  #rejectReady!: (e: Error) => void
-  #resolveClosed!: (info: QmuxCloseInfo) => void
+  /** Unset once the application cancels `datagrams.readable`. */
+  #datagramsIn: ReadableStreamDefaultController<Uint8Array> | undefined
 
-  constructor(socket: RecordSocket, isClient: boolean, config: QmuxConfig = DEFAULT_CONFIG) {
+  constructor(socket: RecordSocket, role: 'client' | 'server') {
     this.#socket = socket
-    this.#isClient = isClient
+    this.#isClient = role === 'client'
     this.#local = {
       maxIdleTimeoutMs: IDLE_TIMEOUT_MS,
       initialMaxData: CONN_WINDOW,
       initialMaxStreamDataBidiLocal: STREAM_WINDOW,
       initialMaxStreamDataBidiRemote: STREAM_WINDOW,
       initialMaxStreamDataUni: STREAM_WINDOW,
-      initialMaxStreamsBidi: config.maxStreamsBidi,
-      initialMaxStreamsUni: config.maxStreamsUni,
+      initialMaxStreamsBidi: MAX_STREAMS_BIDI,
+      initialMaxStreamsUni: MAX_STREAMS_UNI,
       maxDatagramFrameSize: DEFAULT_MAX_RECORD_SIZE,
       maxRecordSize: DEFAULT_MAX_RECORD_SIZE,
     }
-    this.#localMaxBidi = config.maxStreamsBidi
-    this.#localMaxUni = config.maxStreamsUni
-    this.ready = new Promise((resolve, reject) => {
-      this.#resolveReady = resolve
-      this.#rejectReady = reject
-    })
+
+    this.ready = this.#ready.promise
     this.ready.catch(() => {})
-    this.closed = new Promise((resolve) => (this.#resolveClosed = resolve))
-    this.incomingBidirectionalStreams = new ReadableStream({ start: (c) => void (this.#incomingBidi = c) })
-    this.incomingUnidirectionalStreams = new ReadableStream({ start: (c) => void (this.#incomingUni = c) })
+    this.closed = this.#closed.promise
+    this.incomingBidirectionalStreams = new ReadableStream({
+      start: (c) => {
+        this.#incomingBidi = c
+      },
+    })
+    this.incomingUnidirectionalStreams = new ReadableStream({
+      start: (c) => {
+        this.#incomingUni = c
+      },
+    })
     const datagramWritable = () => new WritableStream<Uint8Array>({ write: (chunk) => this.#sendDatagram(chunk) })
     this.datagrams = {
-      readable: new ReadableStream({ start: (c) => void (this.#datagramsIn = c) }),
+      readable: new ReadableStream({
+        start: (c) => {
+          this.#datagramsIn = c
+        },
+        cancel: () => {
+          this.#datagramsIn = undefined
+        },
+      }),
       writable: datagramWritable(),
       createWritable: datagramWritable,
     }
+
     this.#keepalive = setInterval(() => this.#ping(), PING_INTERVAL_MS)
+    // Lets Node.js exit while a session is open
     ;(this.#keepalive as { unref?: () => void }).unref?.()
+    // QMux 4.2: the transport parameters go out as soon as the socket can send
     this.#schedule()
   }
 
-  // ---- WebTransport-shaped API ------------------------------------------------------
-
   async createBidirectionalStream(): Promise<QmuxBidiStream> {
-    const id = await this.#open(true)
+    const id = await this.#open('bidi')
     return { readable: this.#readable(id), writable: this.#writable(id) }
   }
 
   async createUnidirectionalStream(options?: { sendOrder?: number | null }): Promise<WritableStream<Uint8Array>> {
-    const id = await this.#open(false)
+    const id = await this.#open('uni')
     const send = this.#streams.get(id)?.send
     if (send) send.priority = options?.sendOrder ?? 0
     return this.#writable(id)
   }
 
   close(info?: { closeCode?: number; reason?: string }): void {
-    const closeCode = info?.closeCode ?? 0
-    const reason = info?.reason ?? ''
-    this.#shut(
-      { closeCode, reason },
-      {
-        type: 'connection_close',
-        app: true,
-        code: closeCode,
-        frameType: 0,
-        reason: new TextEncoder().encode(reason),
-      },
-    )
+    this.#closeWith('app', info?.closeCode ?? 0, info?.reason ?? '')
   }
 
-  // ---- socket input ---------------------------------------------------------------
-
-  /** Applies one record from the socket. */
   onRecord(record: Uint8Array): void {
     this.#lastRx = Date.now()
     if (this.#close) return
+
     try {
       if (record.length > this.#local.maxRecordSize)
         throw new QmuxProtocolError(QmuxErrorCode.FRAME_ENCODING_ERROR, 'record larger than max_record_size')
+
       for (const frame of decodeRecord(record)) {
         this.#handle(frame)
         if (this.#close) return
       }
     } catch (e) {
       if (!(e instanceof QmuxProtocolError)) throw e
-      this.#fail(e)
+      this.#closeWith('transport', e.code, e.message)
     }
   }
 
-  /** The socket closed under the session. */
   onSocketClosed(reason: string): void {
     this.#shut({ closeCode: 0, reason }, undefined)
   }
 
-  // ---- connection lifecycle ---------------------------------------------------------
+  #closeWith(kind: 'app' | 'transport', code: number, reason: string): void {
+    this.#shut(
+      { closeCode: code, reason },
+      { type: 'connection_close', app: kind === 'app', code, frameType: 0, reason: new TextEncoder().encode(reason) },
+    )
+  }
 
-  #shut(info: QmuxCloseInfo, frame: Frame | undefined): void {
+  #shut(info: QmuxCloseInfo, frame: OutFrame | undefined): void {
     if (this.#close) return
+
     this.#close = info
     clearInterval(this.#keepalive)
     clearTimeout(this.#retryTimer)
+
     if (frame) {
-      // Our CONNECTION_CLOSE goes out at once, ahead of anything still queued.
+      // Our CONNECTION_CLOSE goes out at once, ahead of anything still queued
       const w = new Writer()
       if (!this.#paramsSent) encodeFrame({ type: 'transport_parameters', params: this.#local }, w)
       encodeFrame(frame, w)
       try {
         this.#socket.send(w.finish())
       } catch {
-        // The socket is already gone.
+        // The socket is already gone
       }
     }
     try {
       this.#socket.close()
     } catch {
-      // Already closed.
+      // Already closed
     }
-    const error = new QmuxSessionError(`session closed: ${info.reason || info.closeCode}`)
+
+    const error = this.#closedError()
     for (const stream of this.#streams.values()) {
       if (stream.send) {
         stream.send.queue = []
@@ -338,37 +302,26 @@ export class QmuxSession {
     }
     for (const c of [this.#incomingBidi, this.#incomingUni, this.#datagramsIn]) {
       try {
-        c.close()
+        c?.close()
       } catch {
-        // Already closed or errored.
+        // Already closed or errored
       }
     }
     for (const wake of this.#openWaiters.splice(0)) wake()
-    this.#rejectReady(error)
-    this.#resolveClosed(info)
-  }
 
-  #fail(error: QmuxProtocolError): void {
-    this.#shut(
-      { closeCode: error.code, reason: error.message },
-      {
-        type: 'connection_close',
-        app: false,
-        code: error.code,
-        frameType: 0,
-        reason: new TextEncoder().encode(error.message),
-      },
-    )
+    this.#ready.reject(error)
+    this.#closed.resolve(info)
   }
 
   #ping(): void {
     if (this.#close) return
+
     if (Date.now() - this.#lastRx > IDLE_TIMEOUT_MS) {
       this.#shut({ closeCode: 0, reason: 'idle timeout' }, undefined)
       return
     }
+
     this.#pingSeq += 1
-    this.#pingSent = { seq: this.#pingSeq, at: Date.now() }
     this.#queueControl({ type: 'ping_request', seq: this.#pingSeq })
   }
 
@@ -376,72 +329,73 @@ export class QmuxSession {
     return new QmuxSessionError(`session closed: ${this.#close?.reason || this.#close?.closeCode}`)
   }
 
-  // ---- incoming frames ---------------------------------------------------------------
-
   #handle(frame: Frame): void {
     if (!this.#peer) {
       if (frame.type !== 'transport_parameters')
         throw new QmuxProtocolError(QmuxErrorCode.PROTOCOL_VIOLATION, 'first frame must be the transport parameters')
+
       this.#peer = frame.params
       this.#sendMaxData = frame.params.initialMaxData
       this.#peerMaxBidi = frame.params.initialMaxStreamsBidi
       this.#peerMaxUni = frame.params.initialMaxStreamsUni
       for (const wake of this.#openWaiters.splice(0)) wake()
-      this.#resolveReady()
+      this.#ready.resolve()
       this.#schedule()
       return
     }
+
     switch (frame.type) {
       case 'padding':
       case 'data_blocked':
       case 'stream_data_blocked':
       case 'streams_blocked':
-        return
       case 'ping_response':
-        if (this.#pingSent?.seq === frame.seq) {
-          this.rttMs = Date.now() - this.#pingSent.at
-          this.#pingSent = undefined
-        }
-        return
+        break
       case 'ping_request':
-        return this.#queueControl({ type: 'ping_response', seq: frame.seq })
+        this.#queueControl({ type: 'ping_response', seq: frame.seq })
+        break
       case 'transport_parameters':
         throw new QmuxProtocolError(QmuxErrorCode.PROTOCOL_VIOLATION, 'transport parameters sent twice')
       case 'stream':
-        return this.#onStream(frame.id, frame.offset, frame.data, frame.fin)
+        this.#onStream(frame.id, frame.offset, frame.data, frame.fin)
+        break
       case 'reset_stream':
-        return this.#onReset(frame.id, frame.code, frame.finalSize)
+        this.#onReset(frame.id, frame.code, frame.finalSize)
+        break
       case 'stop_sending':
-        return this.#onStopSending(frame.id, frame.code)
+        this.#onStopSending(frame.id, frame.code)
+        break
       case 'max_data':
         if (frame.max > this.#sendMaxData) {
           this.#sendMaxData = frame.max
           this.#schedule()
         }
-        return
+        break
       case 'max_stream_data': {
-        this.#checkStream(frame.id, true, false)
+        this.#checkStream(frame.id, 'send')
         const send = this.#streams.get(frame.id)?.send
         if (send && frame.max > send.max) {
           send.max = frame.max
           this.#schedule()
         }
-        return
+        break
       }
       case 'max_streams':
         if (frame.max > 2 ** 60)
           throw new QmuxProtocolError(QmuxErrorCode.FRAME_ENCODING_ERROR, 'stream limit above 2^60')
+
         if (frame.bidi) this.#peerMaxBidi = Math.max(this.#peerMaxBidi, frame.max)
         else this.#peerMaxUni = Math.max(this.#peerMaxUni, frame.max)
         for (const wake of this.#openWaiters.splice(0)) wake()
-        return
+        break
       case 'connection_close':
-        return this.#shut({ closeCode: frame.code, reason: new TextDecoder().decode(frame.reason) }, undefined)
-      case 'datagram': {
-        // Drop rather than buffer without bound when the application isn't reading.
-        if ((this.#datagramsIn.desiredSize ?? 0) > -DATAGRAM_QUEUE) this.#datagramsIn.enqueue(frame.data.slice())
-        return
-      }
+        this.#shut({ closeCode: frame.code, reason: new TextDecoder().decode(frame.reason) }, undefined)
+        break
+      case 'datagram':
+        // Drop rather than buffer without bound when the application isn't reading
+        if (this.#datagramsIn && (this.#datagramsIn.desiredSize ?? 0) > -DATAGRAM_QUEUE)
+          this.#datagramsIn.enqueue(frame.data.slice())
+        break
     }
   }
 
@@ -451,22 +405,26 @@ export class QmuxSession {
 
   /** Checks a frame's stream id against who may send what, and opens any peer streams
    * it implies. The stream may since have been closed and forgotten. */
-  #checkStream(id: number, needsSend: boolean, needsRecv: boolean): void {
+  #checkStream(id: number, half: 'send' | 'recv'): void {
     const bidi = (id & 2) === 0
     const index = Math.floor(id / 4)
     const stateError = (reason: string) => new QmuxProtocolError(QmuxErrorCode.STREAM_STATE_ERROR, reason)
+
     if (this.#isLocal(id)) {
       if (index >= (bidi ? this.#nextBidi : this.#nextUni))
         throw stateError('frame for a stream this endpoint never opened')
-      if (!bidi && needsRecv) throw stateError('data on our own unidirectional stream')
+      if (!bidi && half === 'recv') throw stateError('data on our own unidirectional stream')
       return
     }
-    if (!bidi && needsSend) throw stateError("send-side frame for the peer's unidirectional stream")
+
+    if (!bidi && half === 'send') throw stateError("send-side frame for the peer's unidirectional stream")
+
     const opened = bidi ? this.#peerOpenedBidi : this.#peerOpenedUni
     const limit = bidi ? this.#localMaxBidi : this.#localMaxUni
     if (index >= limit)
       throw new QmuxProtocolError(QmuxErrorCode.STREAM_LIMIT_ERROR, 'peer opened more streams than allowed')
-    // Opening a stream opens every lower-numbered one of its type too.
+
+    // Opening a stream opens every lower-numbered one of its type too
     const peer = this.#peer!
     for (let i = opened; i <= index; i++) {
       const newId = i * 4 + (id & 3)
@@ -487,6 +445,7 @@ export class QmuxSession {
   #discard(len: number): void {
     if (this.#recvData + len > this.#recvMaxData)
       throw new QmuxProtocolError(QmuxErrorCode.FLOW_CONTROL_ERROR, 'peer exceeded the connection window')
+
     this.#recvData += len
     this.#consumeConn(len)
   }
@@ -501,11 +460,16 @@ export class QmuxSession {
   }
 
   #onStream(id: number, offset: number, data: Uint8Array, fin: boolean): void {
-    this.#checkStream(id, false, true)
+    this.#checkStream(id, 'recv')
     const len = data.length
     const end = offset + len
     const recv = this.#streams.get(id)?.recv
-    if (!recv || recv.reset !== undefined) return this.#discard(len)
+    if (!recv || recv.reset !== undefined) {
+      this.#discard(len)
+      return
+    }
+
+    // QMux 4.1: STREAM data arrives in order
     if (offset !== recv.received)
       throw new QmuxProtocolError(QmuxErrorCode.PROTOCOL_VIOLATION, 'stream data out of order')
     if (recv.fin !== undefined && (end > recv.fin || (fin && end !== recv.fin)))
@@ -513,6 +477,7 @@ export class QmuxSession {
     if (end > recv.max) throw new QmuxProtocolError(QmuxErrorCode.FLOW_CONTROL_ERROR, 'peer exceeded the stream window')
     if (this.#recvData + len > this.#recvMaxData)
       throw new QmuxProtocolError(QmuxErrorCode.FLOW_CONTROL_ERROR, 'peer exceeded the connection window')
+
     recv.received = end
     if (fin) recv.fin = end
     this.#recvData += len
@@ -520,17 +485,19 @@ export class QmuxSession {
       recv.consumed = end
       this.#consumeConn(len)
     } else if (len > 0) {
-      // The record's buffer is reused by nothing, but copying keeps each chunk small.
+      // Copy so a queued chunk doesn't pin the whole record
       recv.chunks.push(data.slice())
     }
+
     recv.wake?.()
     this.#maybeRemove(id)
   }
 
   #onReset(id: number, code: number, finalSize: number): void {
-    this.#checkStream(id, false, true)
+    this.#checkStream(id, 'recv')
     const recv = this.#streams.get(id)?.recv
     if (!recv || recv.reset !== undefined) return
+
     if (finalSize < recv.received || (recv.fin !== undefined && recv.fin !== finalSize))
       throw new QmuxProtocolError(QmuxErrorCode.FINAL_SIZE_ERROR, 'reset with a different final size')
     if (finalSize > recv.max)
@@ -538,6 +505,7 @@ export class QmuxSession {
     const newBytes = finalSize - recv.received
     if (this.#recvData + newBytes > this.#recvMaxData)
       throw new QmuxProtocolError(QmuxErrorCode.FLOW_CONTROL_ERROR, 'reset past the connection window')
+
     const unread = finalSize - recv.consumed
     recv.received = finalSize
     recv.consumed = finalSize
@@ -545,17 +513,19 @@ export class QmuxSession {
     recv.reset = code
     this.#recvData += newBytes
     this.#consumeConn(unread)
+
     if (!recv.closed) recv.controller?.error(new QmuxStreamError(code))
     recv.wake?.()
     this.#maybeRemove(id)
   }
 
   #onStopSending(id: number, code: number): void {
-    this.#checkStream(id, true, false)
+    this.#checkStream(id, 'send')
     const send = this.#streams.get(id)?.send
     if (!send) return
+
     send.stopped = code
-    // The peer won't read any more, so stop sending with its code, as QUIC does.
+    // The peer won't read any more, so stop sending with its code, as QUIC does
     if (!sendDone(send)) this.#resetSend(id, code)
     send.controller?.error(new QmuxStreamError(code))
   }
@@ -565,25 +535,26 @@ export class QmuxSession {
     if (!stream) return
     if (stream.send && !sendDone(stream.send)) return
     if (stream.recv && !recvDone(stream.recv)) return
+
     this.#streams.delete(id)
     this.#creditDirty.delete(id)
-    if (!this.#isLocal(id)) {
-      if ((id & 2) === 0) {
-        this.#localMaxBidi += 1
-        this.#maxStreamsDirty.bidi = true
-      } else {
-        this.#localMaxUni += 1
-        this.#maxStreamsDirty.uni = true
-      }
-      this.#schedule()
+    if (this.#isLocal(id)) return
+
+    if ((id & 2) === 0) {
+      this.#localMaxBidi += 1
+      this.#maxStreamsDirty.bidi = true
+    } else {
+      this.#localMaxUni += 1
+      this.#maxStreamsDirty.uni = true
     }
+    this.#schedule()
   }
 
-  // ---- local streams ----------------------------------------------------------------
-
-  async #open(bidi: boolean): Promise<number> {
+  async #open(kind: 'bidi' | 'uni'): Promise<number> {
+    const bidi = kind === 'bidi'
     for (;;) {
       if (this.#close) throw this.#closedError()
+
       if (this.#peer) {
         const next = bidi ? this.#nextBidi : this.#nextUni
         if (next < (bidi ? this.#peerMaxBidi : this.#peerMaxUni)) {
@@ -597,6 +568,7 @@ export class QmuxSession {
           return id
         }
       }
+
       await new Promise<void>((resolve) => this.#openWaiters.push(resolve))
     }
   }
@@ -611,7 +583,8 @@ export class QmuxSession {
       close: () => this.#finish(id),
       abort: (reason) => this.#reset(id, codeOf(reason)),
     })
-    // WebTransport send streams expose their priority this way.
+
+    // WebTransport send streams expose their priority this way
     Object.defineProperty(writable, 'sendOrder', {
       get: () => this.#streams.get(id)?.send?.priority ?? 0,
       set: (value: number | null) => {
@@ -624,6 +597,7 @@ export class QmuxSession {
 
   #sendHalf(id: number): SendHalf {
     if (this.#close) throw this.#closedError()
+
     const send = this.#streams.get(id)?.send
     if (!send) throw new QmuxSessionError('stream closed')
     if (send.stopped !== undefined) throw new QmuxStreamError(send.stopped)
@@ -634,11 +608,12 @@ export class QmuxSession {
   async #push(id: number, chunk: Uint8Array): Promise<void> {
     const send = this.#sendHalf(id)
     if (chunk.length > 0) {
-      // The caller may reuse its buffer once write resolves; the bytes may not be sent yet.
+      // The caller may reuse its buffer once write resolves; the bytes may not be sent yet
       send.queue.push(chunk.slice())
       send.queued += chunk.length
       this.#schedule()
     }
+
     while (send.queued >= SEND_QUEUE_LIMIT) {
       await new Promise<void>((resolve) => send.waiters.push(resolve))
       this.#sendHalf(id)
@@ -654,12 +629,14 @@ export class QmuxSession {
   #reset(id: number, code: number): void {
     const send = this.#streams.get(id)?.send
     if (!send || sendDone(send)) return
+
     this.#resetSend(id, code)
   }
 
   #resetSend(id: number, code: number): void {
     const send = this.#streams.get(id)?.send
     if (!send) return
+
     send.queue = []
     send.queued = 0
     send.reset = code
@@ -685,6 +662,7 @@ export class QmuxSession {
     for (;;) {
       const recv = this.#streams.get(id)?.recv
       if (!recv || recv.closed || recv.reset !== undefined) return
+
       const chunk = recv.chunks.shift()
       if (chunk) {
         recv.consumed += chunk.length
@@ -697,12 +675,14 @@ export class QmuxSession {
         recv.controller?.enqueue(chunk)
         return
       }
+
       if (recv.fin === recv.consumed) {
         recv.closed = true
         recv.controller?.close()
         this.#maybeRemove(id)
         return
       }
+
       if (this.#close) return
       await new Promise<void>((resolve) => (recv.wake = resolve))
       recv.wake = undefined
@@ -712,6 +692,7 @@ export class QmuxSession {
   #stop(id: number, code: number): void {
     const recv = this.#streams.get(id)?.recv
     if (!recv || recvDone(recv)) return
+
     recv.stopped = true
     const unread = recv.received - recv.consumed
     recv.consumed = recv.received
@@ -721,32 +702,30 @@ export class QmuxSession {
     this.#maybeRemove(id)
   }
 
-  // ---- datagrams ---------------------------------------------------------------------
-
   #sendDatagram(payload: Uint8Array): void {
     if (this.#close) throw this.#closedError()
+
     // Throwing here would error the whole writable, failing every later datagram; like
-    // WebTransport, a datagram that can't be sent is dropped instead.
+    // WebTransport, a datagram that can't be sent is dropped instead
     const peer = this.#peer
-    const frameLength = 1 + varintLength(payload.length) + payload.length
-    if (!peer || frameLength > Math.min(peer.maxDatagramFrameSize, peer.maxRecordSize)) {
+    if (!peer || datagramFrameLength(payload) > Math.min(peer.maxDatagramFrameSize, peer.maxRecordSize)) {
       logger.warn('QmuxSession', `dropped a ${payload.length}-byte datagram the peer won't accept`)
       return
     }
+
     this.#datagramsOut.push(payload.slice())
     if (this.#datagramsOut.length > DATAGRAM_QUEUE) this.#datagramsOut.shift()
     this.#schedule()
   }
 
-  // ---- outgoing ----------------------------------------------------------------------
-
-  #queueControl(frame: Frame): void {
+  #queueControl(frame: OutFrame): void {
     this.#control.push(frame)
     this.#schedule()
   }
 
   #schedule(): void {
     if (this.#pumpScheduled || this.#close) return
+
     this.#pumpScheduled = true
     queueMicrotask(() => {
       this.#pumpScheduled = false
@@ -757,41 +736,53 @@ export class QmuxSession {
   /** Hands records to the socket while its own buffer stays shallow. */
   #pump(): void {
     if (this.#close) return
+
     while (this.#socket.bufferedAmount < SOCKET_BUFFER_LIMIT) {
-      const record = this.buildRecord()
+      const record = this.#buildRecord()
       if (!record) return
       this.#socket.send(record)
     }
-    // The socket is full; come back once it has drained a little.
+
+    // The socket is full; come back once it has drained a little
     clearTimeout(this.#retryTimer)
     this.#retryTimer = setTimeout(() => this.#pump(), 5)
   }
 
   /** The next record to send, or `undefined` when there is nothing to send. */
-  buildRecord(): Uint8Array | undefined {
+  #buildRecord(): Uint8Array | undefined {
+    // QMux 5.2: no record larger than the peer accepts
     const max = Math.min(this.#peer?.maxRecordSize ?? DEFAULT_MAX_RECORD_SIZE, 1 << 20)
-    const w = new Writer()
+    const w = this.#record
+    w.truncate(0)
+
     if (!this.#paramsSent) {
       encodeFrame({ type: 'transport_parameters', params: this.#local }, w)
       this.#paramsSent = true
     }
+
     if (this.#peer) {
       this.#queueCredit()
+
       while (this.#control.length > 0) {
-        const probe = new Writer()
-        encodeFrame(this.#control[0]!, probe)
-        if (w.length > 0 && w.length + probe.length > max) break
+        const start = w.length
+        encodeFrame(this.#control[0]!, w)
+        if (start > 0 && w.length > max) {
+          w.truncate(start)
+          break
+        }
         this.#control.shift()
-        w.bytes(probe.finish())
       }
-      while (this.#datagramsOut.length > 0 && w.length + STREAM_HEADER_MAX + this.#datagramsOut[0]!.length <= max)
+
+      while (this.#datagramsOut.length > 0 && w.length + datagramFrameLength(this.#datagramsOut[0]!) <= max)
         encodeFrame({ type: 'datagram', data: this.#datagramsOut.shift()! }, w)
+
       while (w.length + STREAM_HEADER_MAX < max) {
         const id = this.#nextSender()
         if (id === undefined) break
         this.#writeStreamFrame(id, max - w.length - STREAM_HEADER_MAX, w)
       }
     }
+
     return w.length > 0 ? w.finish() : undefined
   }
 
@@ -800,11 +791,13 @@ export class QmuxSession {
       this.#maxDataDirty = false
       this.#control.push({ type: 'max_data', max: this.#recvMaxData })
     }
+
     for (const id of this.#creditDirty) {
       const recv = this.#streams.get(id)?.recv
       if (recv && !recvDone(recv)) this.#control.push({ type: 'max_stream_data', id, max: recv.max })
     }
     this.#creditDirty.clear()
+
     if (this.#maxStreamsDirty.bidi) this.#control.push({ type: 'max_streams', bidi: true, max: this.#localMaxBidi })
     if (this.#maxStreamsDirty.uni) this.#control.push({ type: 'max_streams', bidi: false, max: this.#localMaxUni })
     this.#maxStreamsDirty = { bidi: false, uni: false }
@@ -816,10 +809,12 @@ export class QmuxSession {
     const connCredit = this.#sendMaxData - this.#sentData
     let best: { id: number; priority: number; after: boolean } | undefined
     let connBlocked = false
+
     // shortcut: scans every stream per frame; index ready streams by priority if
     // sessions with thousands of streams show up in profiles.
     for (const [id, { send }] of this.#streams) {
       if (!send || send.reset !== undefined || (send.queued === 0 && send.fin !== 'queued')) continue
+
       const finOnly = send.queued === 0
       const streamCredit = send.max > send.offset
       if (!finOnly && !(streamCredit && connCredit > 0)) {
@@ -830,7 +825,8 @@ export class QmuxSession {
         connBlocked ||= connCredit === 0
         continue
       }
-      // Ids after the cursor come first, so equal priorities take turns.
+
+      // Ids after the cursor come first, so equal priorities take turns
       const after = id > this.#rrCursor
       if (
         !best ||
@@ -840,6 +836,7 @@ export class QmuxSession {
       )
         best = { id, priority: send.priority, after }
     }
+
     if (connBlocked && this.#dataBlockedAt !== this.#sendMaxData) {
       this.#dataBlockedAt = this.#sendMaxData
       this.#control.push({ type: 'data_blocked', limit: this.#sendMaxData })
@@ -851,12 +848,14 @@ export class QmuxSession {
   #writeStreamFrame(id: number, room: number, w: Writer): void {
     const send = this.#streams.get(id)?.send
     if (!send) return
+
     const n = Math.min(send.queued, send.max - send.offset, this.#sendMaxData - this.#sentData, room)
     const fin = send.fin === 'queued' && n === send.queued
-    w.byte(0x08 | 0x04 | 0x02 | (fin ? 1 : 0))
+    w.byte(STREAM_OFF_LEN | (fin ? 1 : 0))
     w.varint(id)
     w.varint(send.offset)
     w.varint(n)
+
     let left = n
     while (left > 0) {
       const front = send.queue[0]!
@@ -870,6 +869,7 @@ export class QmuxSession {
         left = 0
       }
     }
+
     send.offset += n
     send.queued -= n
     this.#sentData += n
@@ -880,19 +880,75 @@ export class QmuxSession {
   }
 }
 
+/** The numeric code a reset or stop reason carries; 0 when it carries none. */
+function codeOf(reason: unknown): number {
+  const code = (reason as { streamErrorCode?: unknown } | null | undefined)?.streamErrorCode
+  return typeof code === 'number' ? code : 0
+}
+
+/** A DATAGRAM frame with a Length field (type 0x31). */
+function datagramFrameLength(payload: Uint8Array): number {
+  return 1 + varintLength(payload.length) + payload.length
+}
+
+function sendHalf(max: number): SendHalf {
+  return {
+    queue: [],
+    queued: 0,
+    offset: 0,
+    max,
+    fin: 'open',
+    reset: undefined,
+    stopped: undefined,
+    priority: 0,
+    blockedAt: undefined,
+    waiters: [],
+    controller: undefined,
+  }
+}
+
+function recvHalf(window: number): RecvHalf {
+  return {
+    chunks: [],
+    received: 0,
+    consumed: 0,
+    max: window,
+    window,
+    fin: undefined,
+    reset: undefined,
+    stopped: false,
+    closed: false,
+    wake: undefined,
+    controller: undefined,
+  }
+}
+
+function sendDone(s: SendHalf): boolean {
+  return s.reset !== undefined || s.fin === 'sent'
+}
+
+function recvDone(r: RecvHalf): boolean {
+  return r.reset !== undefined || r.stopped || r.closed
+}
+
 if (import.meta.vitest) {
   const { describe, test, expect } = import.meta.vitest
 
-  /** Two sessions back to back; records cross in a microtask, as over a socket. */
-  function pair(): [QmuxSession, QmuxSession] {
+  /** Two sessions back to back; records cross in a microtask, as over a socket. Also
+   * returns the records the client sent. */
+  function pair(): [QmuxSession, QmuxSession, Uint8Array[]] {
     const sessions: QmuxSession[] = []
+    const sent: Uint8Array[] = []
     const socket = (peer: number): RecordSocket => ({
-      send: (record) => queueMicrotask(() => sessions[peer]!.onRecord(record)),
+      send: (record) => {
+        if (peer === 1) sent.push(record)
+        queueMicrotask(() => sessions[peer]!.onRecord(record))
+      },
       bufferedAmount: 0,
       close: () => queueMicrotask(() => sessions[peer]!.onSocketClosed('closed')),
     })
-    sessions.push(new QmuxSession(socket(1), true), new QmuxSession(socket(0), false))
-    return [sessions[0]!, sessions[1]!]
+    sessions.push(new QmuxSession(socket(1), 'client'), new QmuxSession(socket(0), 'server'))
+    return [sessions[0]!, sessions[1]!, sent]
   }
 
   async function readAll(readable: ReadableStream<Uint8Array>): Promise<Uint8Array> {
@@ -959,16 +1015,16 @@ if (import.meta.vitest) {
     })
 
     test('higher sendOrder goes first', async () => {
-      const [client, server] = pair()
+      const [client, , sent] = pair()
       await client.ready
       const low = await client.createUnidirectionalStream({ sendOrder: 1 })
       const high = await client.createUnidirectionalStream({ sendOrder: 10 })
+      const before = sent.length
       void low.getWriter().write(new Uint8Array(20000).fill(1))
       void high.getWriter().write(new Uint8Array(20000).fill(2))
-      const record = client.buildRecord()!
-      const streams = decodeRecord(record).filter((f) => f.type === 'stream')
+      await new Promise((r) => setTimeout(r, 0))
+      const streams = decodeRecord(sent[before]!).filter((f) => f.type === 'stream')
       expect(streams.map((f) => (f as { id: number }).id)).toEqual([6])
-      void server
     })
 
     test('the peer sending past a stream window closes the session with FLOW_CONTROL_ERROR', async () => {
@@ -980,20 +1036,41 @@ if (import.meta.vitest) {
       const chunk = 16000
       for (let offset = 0; offset <= STREAM_WINDOW; offset += chunk) {
         const w = new Writer()
-        encodeFrame({ type: 'stream', id: 2, offset, data: new Uint8Array(chunk), fin: false }, w)
+        w.byte(STREAM_OFF_LEN)
+        w.varint(2)
+        w.varint(offset)
+        w.varint(chunk)
+        w.bytes(new Uint8Array(chunk))
         server.onRecord(w.finish())
       }
       expect((await server.closed).closeCode).toBe(QmuxErrorCode.FLOW_CONTROL_ERROR)
     })
 
-    test('a datagram too large is dropped and later ones still go through', async () => {
+    test('a datagram too large is dropped, one that just fits a record still goes', async () => {
       const [client, server] = pair()
       await Promise.all([client.ready, server.ready])
       const writer = client.datagrams.writable.getWriter()
+      const largest = DEFAULT_MAX_RECORD_SIZE - 3
       await writer.write(new Uint8Array(DEFAULT_MAX_RECORD_SIZE + 1))
+      await writer.write(new Uint8Array(largest))
       await writer.write(new Uint8Array([7]))
-      const { value } = await server.datagrams.readable.getReader().read()
-      expect([...value!]).toEqual([7])
+      const reader = server.datagrams.readable.getReader()
+      expect((await reader.read()).value!.length).toBe(largest)
+      expect([...(await reader.read()).value!]).toEqual([7])
+    })
+
+    test('a datagram after the reader is cancelled is dropped, and the rest of its record still applies', async () => {
+      const [client, server] = pair()
+      await Promise.all([client.ready, server.ready])
+      await client.datagrams.readable.cancel()
+      const writable = await server.createUnidirectionalStream()
+      const writer = server.datagrams.writable.getWriter()
+      await writer.write(new Uint8Array([7]))
+      await writable.getWriter().write(new Uint8Array([1, 2]))
+      const { value: readable } = await client.incomingUnidirectionalStreams.getReader().read()
+      const { value } = await readable!.getReader().read()
+      expect([...value!]).toEqual([1, 2])
+      expect(await Promise.race([client.closed, new Promise((r) => setTimeout(() => r('open'), 20))])).toBe('open')
     })
 
     test('close reaches the peer with its code and reason, and fails pending work', async () => {

@@ -31,8 +31,7 @@ export const QmuxErrorCode = {
   PROTOCOL_VIOLATION: 0xa,
 } as const
 
-// These codepoints are provisional and expected to change before the format is final;
-// they live only here so a change is one edit. They exceed 2^53, hence bigint.
+// Provisional codepoints (QMux 13.1), above 2^53 so bigint
 const QX_TRANSPORT_PARAMETERS = 0x3f5153300d0a0d0an
 const QX_PING_REQUEST = 0x348c67529ef8c7bdn
 const QX_PING_RESPONSE = 0x348c67529ef8c7ben
@@ -42,6 +41,8 @@ const TP_MAX_RECORD_SIZE = 0x0571c59429cd0845n
 export const DEFAULT_MAX_RECORD_SIZE = 16382
 /** Bytes a STREAM frame header takes at most: type, id, offset, length. */
 export const STREAM_HEADER_MAX = 1 + 8 + 8 + 8
+/** STREAM frame type with OFF and LEN set, so a record can hold several frames; `| 1` adds FIN. */
+export const STREAM_OFF_LEN = 0x08 | 0x04 | 0x02
 
 /** A connection error: the QUIC error code to close with, and why. */
 export class QmuxProtocolError extends Error {
@@ -54,8 +55,6 @@ export class QmuxProtocolError extends Error {
   }
 }
 
-const encoding = (reason: string) => new QmuxProtocolError(QmuxErrorCode.FRAME_ENCODING_ERROR, reason)
-
 export function varintLength(v: number | bigint): number {
   const n = BigInt(v)
   if (n < 64n) return 1
@@ -66,20 +65,20 @@ export function varintLength(v: number | bigint): number {
 
 /** Appends QUIC variable-length integers to a growing byte list. */
 export class Writer {
-  #buf = new Uint8Array(256)
+  #buf: Uint8Array
   #len = 0
+
+  constructor(capacity = 256) {
+    this.#buf = new Uint8Array(capacity)
+  }
 
   get length(): number {
     return this.#len
   }
 
-  #reserve(n: number): void {
-    if (this.#len + n <= this.#buf.length) return
-    let size = this.#buf.length * 2
-    while (size < this.#len + n) size *= 2
-    const next = new Uint8Array(size)
-    next.set(this.#buf.subarray(0, this.#len))
-    this.#buf = next
+  /** Drops everything written after `length`. */
+  truncate(length: number): void {
+    this.#len = length
   }
 
   byte(b: number): void {
@@ -94,9 +93,13 @@ export class Writer {
   }
 
   varint(v: number | bigint): void {
-    // Fast path for the common case; bigint only for large values and frame types.
+    // Fast path: bigint only for values from 2^30 and the QMux frame types
     if (typeof v === 'number' && v < 1073741824) {
-      if (v < 64) return this.byte(v)
+      if (v < 64) {
+        this.byte(v)
+        return
+      }
+
       this.#reserve(4)
       if (v < 16384) {
         this.#buf[this.#len++] = 0x40 | (v >> 8)
@@ -121,23 +124,39 @@ export class Writer {
   finish(): Uint8Array {
     return this.#buf.slice(0, this.#len)
   }
+
+  #reserve(n: number): void {
+    if (this.#len + n <= this.#buf.length) return
+
+    let size = this.#buf.length * 2
+    while (size < this.#len + n) size *= 2
+    const next = new Uint8Array(size)
+    next.set(this.#buf.subarray(0, this.#len))
+    this.#buf = next
+  }
 }
 
 class Reader {
+  readonly #buf: Uint8Array
   #pos = 0
-  constructor(readonly buf: Uint8Array) {}
+
+  constructor(buf: Uint8Array) {
+    this.#buf = buf
+  }
 
   get done(): boolean {
-    return this.#pos >= this.buf.length
+    return this.#pos >= this.#buf.length
   }
 
   bigVarint(): bigint {
-    const first = this.buf[this.#pos]
+    const first = this.#buf[this.#pos]
     if (first === undefined) throw encoding('truncated varint')
+
     const len = 1 << (first >> 6)
-    if (this.#pos + len > this.buf.length) throw encoding('truncated varint')
+    if (this.#pos + len > this.#buf.length) throw encoding('truncated varint')
+
     let v = BigInt(first & 0x3f)
-    for (let i = 1; i < len; i++) v = (v << 8n) | BigInt(this.buf[this.#pos + i]!)
+    for (let i = 1; i < len; i++) v = (v << 8n) | BigInt(this.#buf[this.#pos + i]!)
     this.#pos += len
     return v
   }
@@ -150,18 +169,19 @@ class Reader {
   }
 
   take(len: number): Uint8Array {
-    if (this.#pos + len > this.buf.length) throw encoding('frame runs past the end of the record')
-    const out = this.buf.subarray(this.#pos, this.#pos + len)
+    if (this.#pos + len > this.#buf.length) throw encoding('frame runs past the end of the record')
+
+    const out = this.#buf.subarray(this.#pos, this.#pos + len)
     this.#pos += len
     return out
   }
 
   rest(): Uint8Array {
-    return this.take(this.buf.length - this.#pos)
+    return this.take(this.#buf.length - this.#pos)
   }
 }
 
-/** The transport parameters QMux carries. Absent ones take QUIC's default of 0. */
+/** The transport parameters QMux carries (QMux 5.1). */
 export type TransportParams = {
   maxIdleTimeoutMs: number
   initialMaxData: number
@@ -174,18 +194,6 @@ export type TransportParams = {
   maxDatagramFrameSize: number
   maxRecordSize: number
 }
-
-export const defaultTransportParams = (): TransportParams => ({
-  maxIdleTimeoutMs: 0,
-  initialMaxData: 0,
-  initialMaxStreamDataBidiLocal: 0,
-  initialMaxStreamDataBidiRemote: 0,
-  initialMaxStreamDataUni: 0,
-  initialMaxStreamsBidi: 0,
-  initialMaxStreamsUni: 0,
-  maxDatagramFrameSize: 0,
-  maxRecordSize: DEFAULT_MAX_RECORD_SIZE,
-})
 
 const PARAM_IDS: Array<[bigint, keyof TransportParams]> = [
   [0x01n, 'maxIdleTimeoutMs'],
@@ -265,69 +273,76 @@ export type Frame =
   | { type: 'ping_request'; seq: number }
   | { type: 'ping_response'; seq: number }
 
-export function encodeFrame(frame: Frame, w: Writer): void {
+/** A frame the session sends through `encodeFrame`; STREAM frames it writes straight from its send queues. */
+export type OutFrame = Exclude<Frame, { type: 'padding' | 'stream' }>
+
+export function encodeFrame(frame: OutFrame, w: Writer): void {
   switch (frame.type) {
-    case 'padding':
-      return w.byte(0x00)
     case 'reset_stream':
       w.byte(0x04)
       w.varint(frame.id)
       w.varint(frame.code)
-      return w.varint(frame.finalSize)
+      w.varint(frame.finalSize)
+      break
     case 'stop_sending':
       w.byte(0x05)
       w.varint(frame.id)
-      return w.varint(frame.code)
-    case 'stream':
-      // Always with OFF and LEN, so a record can hold several frames.
-      w.byte(0x08 | 0x04 | 0x02 | (frame.fin ? 1 : 0))
-      w.varint(frame.id)
-      w.varint(frame.offset)
-      w.varint(frame.data.length)
-      return w.bytes(frame.data)
+      w.varint(frame.code)
+      break
     case 'max_data':
       w.byte(0x10)
-      return w.varint(frame.max)
+      w.varint(frame.max)
+      break
     case 'max_stream_data':
       w.byte(0x11)
       w.varint(frame.id)
-      return w.varint(frame.max)
+      w.varint(frame.max)
+      break
     case 'max_streams':
       w.byte(frame.bidi ? 0x12 : 0x13)
-      return w.varint(frame.max)
+      w.varint(frame.max)
+      break
     case 'data_blocked':
       w.byte(0x14)
-      return w.varint(frame.limit)
+      w.varint(frame.limit)
+      break
     case 'stream_data_blocked':
       w.byte(0x15)
       w.varint(frame.id)
-      return w.varint(frame.limit)
+      w.varint(frame.limit)
+      break
     case 'streams_blocked':
       w.byte(frame.bidi ? 0x16 : 0x17)
-      return w.varint(frame.limit)
+      w.varint(frame.limit)
+      break
     case 'connection_close':
       w.byte(frame.app ? 0x1d : 0x1c)
       w.varint(frame.code)
       if (!frame.app) w.varint(frame.frameType)
       w.varint(frame.reason.length)
-      return w.bytes(frame.reason)
+      w.bytes(frame.reason)
+      break
     case 'datagram':
       w.byte(0x31)
       w.varint(frame.data.length)
-      return w.bytes(frame.data)
+      w.bytes(frame.data)
+      break
     case 'transport_parameters': {
       const body = new Writer()
       encodeParams(frame.params, body)
       w.varint(QX_TRANSPORT_PARAMETERS)
       w.varint(body.length)
-      return w.bytes(body.finish())
+      w.bytes(body.finish())
+      break
     }
     case 'ping_request':
       w.varint(QX_PING_REQUEST)
-      return w.varint(frame.seq)
+      w.varint(frame.seq)
+      break
     case 'ping_response':
       w.varint(QX_PING_RESPONSE)
-      return w.varint(frame.seq)
+      w.varint(frame.seq)
+      break
   }
 }
 
@@ -385,10 +400,29 @@ function decodeFrame(r: Reader): Frame {
   }
 }
 
+function encoding(reason: string): QmuxProtocolError {
+  return new QmuxProtocolError(QmuxErrorCode.FRAME_ENCODING_ERROR, reason)
+}
+
+/** Absent parameters take QUIC's default of 0, except max_record_size (QMux 5.2). */
+function defaultTransportParams(): TransportParams {
+  return {
+    maxIdleTimeoutMs: 0,
+    initialMaxData: 0,
+    initialMaxStreamDataBidiLocal: 0,
+    initialMaxStreamDataBidiRemote: 0,
+    initialMaxStreamDataUni: 0,
+    initialMaxStreamsBidi: 0,
+    initialMaxStreamsUni: 0,
+    maxDatagramFrameSize: 0,
+    maxRecordSize: DEFAULT_MAX_RECORD_SIZE,
+  }
+}
+
 if (import.meta.vitest) {
   const { describe, test, expect } = import.meta.vitest
 
-  const bytesOf = (frame: Frame) => {
+  const bytesOf = (frame: OutFrame) => {
     const w = new Writer()
     encodeFrame(frame, w)
     return w.finish()
@@ -411,11 +445,9 @@ if (import.meta.vitest) {
     })
 
     test('every frame round-trips', () => {
-      const frames: Frame[] = [
-        { type: 'padding' },
+      const frames: Array<OutFrame> = [
         { type: 'reset_stream', id: 6, code: 0x2, finalSize: 1000 },
         { type: 'stop_sending', id: 4, code: 0x10 },
-        { type: 'stream', id: 2, offset: 70000, data: new TextEncoder().encode('hello'), fin: true },
         { type: 'max_data', max: 1 << 24 },
         { type: 'max_stream_data', id: 3, max: 1 << 20 },
         { type: 'max_streams', bidi: true, max: 100 },
@@ -442,14 +474,21 @@ if (import.meta.vitest) {
       for (const frame of frames) expect(decodeRecord(bytesOf(frame))).toEqual([frame])
     })
 
-    // The same bytes the Rust codec's tests pin, so both sides agree on the wire.
+    // The same bytes the Rust codec's tests pin, so both sides agree on the wire
     test('golden bytes shared with the Rust codec', () => {
       const params = bytesOf({ type: 'transport_parameters', params: defaultTransportParams() })
       expect(new TextDecoder('latin1').decode(params.subarray(0, 8))).toBe('\xffQS0\r\n\r\n')
       expect(params[8]).toBe(0)
-      // STREAM with OFF, no LEN, FIN: id 0, offset 0, "abc" to the end of the record.
+      // STREAM with OFF, no LEN, FIN: id 0, offset 0, "abc" to the end of the record
       expect(decodeRecord(Uint8Array.from([0x0d, 0x00, 0x00, 0x61, 0x62, 0x63]))).toEqual([
         { type: 'stream', id: 0, offset: 0, data: new TextEncoder().encode('abc'), fin: true },
+      ])
+      // STREAM as the session writes it, then PADDING: id 2, offset 70000, "hi", FIN
+      expect(
+        decodeRecord(Uint8Array.from([STREAM_OFF_LEN | 1, 0x02, 0x80, 0x01, 0x11, 0x70, 0x02, 0x68, 0x69, 0x00])),
+      ).toEqual([
+        { type: 'stream', id: 2, offset: 70000, data: new TextEncoder().encode('hi'), fin: true },
+        { type: 'padding' },
       ])
     })
 

@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
+import { withTimeout } from '@/client/util/timeout'
 import { logger } from '@/util/logger'
-import { withTimeout } from '../util/timeout'
-import { QmuxSession, type RecordSocket } from './session'
+import type { RecordSocket } from './session'
 
 /**
  * @public
@@ -46,62 +46,9 @@ export type MoqtTransport = Pick<
   | 'datagrams'
 >
 
-/** The QMux version this client speaks, as moq-dev puts it in front of the MoQ version. */
+/** The QMux version, as moq-dev puts it in front of the MoQ version in the subprotocol. */
 const QMUX_PREFIX = 'qmux-02.'
-/** How long to wait for the relay's QMux transport parameters once the WebSocket is open. */
 const QMUX_HANDSHAKE_TIMEOUT_MS = 10000
-
-/** WebSocket subprotocols for the MoQ `versions`: moq-dev's prefixed form first, then bare. */
-export function webSocketProtocols(versions: readonly string[]): string[] {
-  return versions.flatMap((v) => [QMUX_PREFIX + v, v])
-}
-
-/** The `ws(s)://` twin of an `http(s)://` URL. */
-export function toWebSocketUrl(url: string): string {
-  const u = new URL(url)
-  u.protocol = u.protocol === 'http:' ? 'ws:' : 'wss:'
-  return u.toString()
-}
-
-/** Opens a WebSocket to `url` and runs QMux on it; resolves once the session is up. */
-export async function connectWebSocket(url: string, versions: readonly string[]): Promise<QmuxSession> {
-  const protocols = webSocketProtocols(versions)
-  const ws = new WebSocket(toWebSocketUrl(url), protocols)
-  ws.binaryType = 'arraybuffer'
-  await new Promise<void>((resolve, reject) => {
-    ws.onopen = () => resolve()
-    ws.onerror = () => reject(new Error(`WebSocket connection to ${url} failed`))
-    ws.onclose = (e) => reject(new Error(`WebSocket closed during the handshake: ${e.code} ${e.reason}`))
-  })
-  // A relay that answers without a subprotocol didn't agree on a MoQ version.
-  if (!protocols.includes(ws.protocol)) {
-    ws.close()
-    throw new Error(`The relay chose no MoQ version (offered ${protocols.join(', ')})`)
-  }
-  const socket: RecordSocket = {
-    // Records come from Writer.finish(), always backed by a plain ArrayBuffer.
-    send: (record) => ws.send(record as Uint8Array<ArrayBuffer>),
-    get bufferedAmount() {
-      return ws.bufferedAmount
-    },
-    close: () => ws.close(1000),
-  }
-  const session = new QmuxSession(socket, true)
-  ws.onmessage = (e: MessageEvent) => {
-    if (e.data instanceof ArrayBuffer) session.onRecord(new Uint8Array(e.data))
-    else session.onSocketClosed('the relay sent a text message')
-  }
-  ws.onclose = (e) => session.onSocketClosed(`WebSocket closed: ${e.code} ${e.reason}`)
-  ws.onerror = null
-  // A server that agrees on a subprotocol but never speaks QMux must not hang init().
-  try {
-    await withTimeout(session.ready, QMUX_HANDSHAKE_TIMEOUT_MS, 'The relay sent no QMux transport parameters')
-  } catch (error) {
-    session.close()
-    throw error
-  }
-  return session
-}
 
 /**
  * Opens the session's transport. `options.protocols` are the MoQ versions to offer,
@@ -120,10 +67,12 @@ export async function openTransport(
     } else {
       const webTransport = new WebTransport(url, options)
       webTransport.closed.catch(() => {})
+
       if (mode === 'webtransport') {
         await webTransport.ready
         return { transport: webTransport, kind: 'webtransport' }
       }
+
       try {
         await withTimeout(webTransport.ready, webTransportTimeoutMs, 'WebTransport did not connect in time')
         return { transport: webTransport, kind: 'webtransport' }
@@ -132,11 +81,131 @@ export async function openTransport(
         try {
           webTransport.close()
         } catch {
-          // Never connected.
+          // Never connected
         }
       }
     }
   }
+
   const session = await connectWebSocket(url, options.protocols ?? [])
   return { transport: session as unknown as MoqtTransport, kind: 'websocket' }
+}
+
+/** Opens a WebSocket to `url` and runs QMux on it; resolves once the session is up. */
+async function connectWebSocket(url: string, versions: readonly string[]) {
+  // Loaded on first use, so clients that never fall back don't download QMux
+  const { QmuxSession } = await import('./session')
+
+  const protocols = versions.flatMap((v) => [QMUX_PREFIX + v, v])
+  const wsUrl = new URL(url)
+  wsUrl.protocol = wsUrl.protocol === 'http:' ? 'ws:' : 'wss:'
+  const ws = new WebSocket(wsUrl, protocols)
+  ws.binaryType = 'arraybuffer'
+  await new Promise<void>((resolve, reject) => {
+    ws.onopen = () => resolve()
+    ws.onerror = () => reject(new Error(`WebSocket connection to ${url} failed`))
+    ws.onclose = (e) => reject(new Error(`WebSocket closed during the handshake: ${e.code} ${e.reason}`))
+  })
+
+  // A relay that answers without a subprotocol didn't agree on a MoQ version
+  if (!protocols.includes(ws.protocol)) {
+    ws.close()
+    throw new Error(`The relay chose no MoQ version (offered ${protocols.join(', ')})`)
+  }
+
+  const socket: RecordSocket = {
+    // Records come from Writer.finish(), always backed by a plain ArrayBuffer
+    send: (record) => ws.send(record as Uint8Array<ArrayBuffer>),
+    get bufferedAmount() {
+      return ws.bufferedAmount
+    },
+    close: () => ws.close(1000),
+  }
+  const session = new QmuxSession(socket, 'client')
+  ws.onmessage = (e: MessageEvent) => {
+    if (e.data instanceof ArrayBuffer) session.onRecord(new Uint8Array(e.data))
+    else session.onSocketClosed('the relay sent a text message')
+  }
+  ws.onclose = (e) => session.onSocketClosed(`WebSocket closed: ${e.code} ${e.reason}`)
+  ws.onerror = null
+
+  // A server that agrees on a subprotocol but never speaks QMux must not hang init()
+  try {
+    await withTimeout(session.ready, QMUX_HANDSHAKE_TIMEOUT_MS, 'The relay sent no QMux transport parameters')
+  } catch (error) {
+    session.close()
+    throw error
+  }
+  return session
+}
+
+if (import.meta.vitest) {
+  const { describe, test, expect, vi, afterEach } = import.meta.vitest
+
+  /** Opens at once and answers with the client's own transport parameters, a valid first record. */
+  class FakeWebSocket {
+    static last: FakeWebSocket | undefined
+    readonly url: string
+    readonly protocols: string[]
+    readonly protocol: string
+    binaryType = ''
+    bufferedAmount = 0
+    answered = false
+    onopen: (() => void) | null = null
+    onmessage: ((e: { data: ArrayBuffer }) => void) | null = null
+    onclose: (() => void) | null = null
+    onerror: (() => void) | null = null
+
+    constructor(url: URL, protocols: string[]) {
+      this.url = url.toString()
+      this.protocols = protocols
+      this.protocol = protocols[0]!
+      FakeWebSocket.last = this
+      queueMicrotask(() => this.onopen?.())
+    }
+
+    send(record: Uint8Array): void {
+      if (this.answered) return
+
+      this.answered = true
+      const data = record.slice().buffer
+      queueMicrotask(() => this.onmessage?.({ data }))
+    }
+
+    close(): void {}
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  describe('openTransport', () => {
+    test('auto falls back to QMux over WebSocket when WebTransport does not connect in time', async () => {
+      const abandon = vi.fn()
+      vi.stubGlobal(
+        'WebTransport',
+        class {
+          ready = new Promise(() => {})
+          closed = new Promise(() => {})
+          close = abandon
+        },
+      )
+      vi.stubGlobal('WebSocket', FakeWebSocket)
+
+      const opened = await openTransport('https://relay.test/moq', { protocols: ['moqt-22'] }, 'auto', 10)
+
+      expect(opened.kind).toBe('websocket')
+      expect(abandon).toHaveBeenCalled()
+      expect(FakeWebSocket.last!.url).toBe('wss://relay.test/moq')
+      expect(FakeWebSocket.last!.protocols).toEqual(['qmux-02.moqt-22', 'moqt-22'])
+      opened.transport.close()
+    })
+
+    test('webtransport mode fails without WebTransport instead of falling back', async () => {
+      vi.stubGlobal('WebTransport', undefined)
+      vi.stubGlobal('WebSocket', FakeWebSocket)
+
+      await expect(openTransport('https://relay.test/moq', {}, 'webtransport', 10)).rejects.toThrow(/not available/)
+    })
+  })
 }

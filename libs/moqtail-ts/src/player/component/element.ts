@@ -136,6 +136,20 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
     return this.#error
   }
 
+  /** As on `<video>`: custom-media-element would reflect `crossorigin` as a boolean, `false` when absent */
+  override get crossOrigin(): string | null {
+    return this.getAttribute('crossorigin')
+  }
+
+  override set crossOrigin(value: string | null) {
+    if (value === null) {
+      this.removeAttribute('crossorigin')
+      return
+    }
+
+    this.setAttribute('crossorigin', value)
+  }
+
   /** The inner video's `error` is left out: the sink recovers from those, and fatal ones arrive through the player. */
   override handleEvent(event: Event): void {
     if (event.type !== 'error') super.handleEvent(event)

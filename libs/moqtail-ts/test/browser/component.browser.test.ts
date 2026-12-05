@@ -189,6 +189,17 @@ describe('component', () => {
     await until(() => reloaded.state === 'destroyed', 'the old player destroyed')
   })
 
+  test('crossOrigin reflects its attribute as a string, and null when absent', () => {
+    const el = create()
+    expect(el.crossOrigin).toBeNull()
+    el.crossOrigin = 'anonymous'
+    expect(el.getAttribute('crossorigin')).toBe('anonymous')
+    el.setAttribute('crossorigin', '')
+    expect(el.crossOrigin).toBe('')
+    el.crossOrigin = null
+    expect(el.hasAttribute('crossorigin')).toBe(false)
+  })
+
   test('an empty config.plugins installs no plugins, not the defaults', () => {
     const el = create({ preload: 'none' }, { plugins: [] })
     el.src = ch07.uri()

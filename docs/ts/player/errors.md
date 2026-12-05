@@ -57,7 +57,7 @@ const video = document.querySelector('video')!
 const status = document.querySelector<HTMLParagraphElement>('#status')!
 const playButton = document.querySelector<HTMLButtonElement>('#play')!
 
-const player = new MOQtailPlayer({ plugins: [liveBuffer()], client: { reconnectAttempts: 10 } })
+const player = new MOQtailPlayer({ plugins: [liveBuffer()], reconnectAttempts: 10 })
   .source('moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog')
   .sink(video)
 
@@ -116,7 +116,7 @@ These codes are errors:
 | `UNSUPPORTED_SOURCE` | `source`  | `source()` gets a URL it can't use, such as one that isn't an [MSF URL](/ts/reference/msf-url). No element accepts a track: [which tracks play](/ts/reference/msf-url#which-tracks-play). The catalog lists no track the browser can play, or none for its video or its audio. An element fails to start, such as the canvas sink on a stream that isn't live, or on a canvas an earlier player's worker took. | Check the URL, and that the browser plays the stream's codecs. Give each player [its own canvas](/ts/player/worker#give-each-player-a-new-canvas). |
 | `UNSUPPORTED_ORIGIN` | `source`  | Players share one client per page, so a player for another origin, or with other `client` options or plugin setup parameters, can't connect while it is in use. Also when two plugins of one player set a setup parameter to different values.                                                                                                                                                                 | Give every player on the page the same origin, `client` options and plugins. Destroy the others before you switch origin.                          |
 | `CATALOG_TIMEOUT`    | `source`  | No usable catalog, or for a track URL without one no answer or first object, arrived within `catalogTimeoutMs`, 10 000 ms by default.                                                                                                                                                                                                                                                                          | Check the namespace in the URL, and that the publisher is live. Raise `catalogTimeoutMs` for a slow start.                                         |
-| `SESSION_LOST`       | `network` | The player couldn't connect, or couldn't reconnect within `client.reconnectAttempts` attempts.                                                                                                                                                                                                                                                                                                                 | Check the relay's address and certificate. [Create a new player](#reconnect-after-a-lost-session) to try again.                                    |
+| `SESSION_LOST`       | `network` | The player couldn't connect, or couldn't reconnect within `reconnectAttempts` attempts.                                                                                                                                                                                                                                                                                                                        | Check the relay's address and certificate. [Create a new player](#reconnect-after-a-lost-session) to try again.                                    |
 | `MEDIA_FAILURE`      | `media`   | The browser couldn't play the media: the `<video>` sink couldn't create a source buffer, or playback failed again after it rebuilt the media source. The canvas sink couldn't start its audio output. An engine or the worker failed.                                                                                                                                                                          | Check that the browser plays the stream's codecs.                                                                                                  |
 | `SEEK_FAILED`        | `source`  | `seek()` rejects: a source couldn't seek there.                                                                                                                                                                                                                                                                                                                                                                | Seek within the `<video>`'s `seekable` range.                                                                                                      |
 | `NO_MEDIA_SINK`      | `media`   | No declared sink can play any track of the catalog, such as a canvas for a stream that has no LOC tracks. A media sink was left with no pads. A playback call came without a media sink.                                                                                                                                                                                                                       | Declare a sink that fits the stream: a `<video>` for CMAF and LOCMAF, a `<canvas>` for LOC.                                                        |
@@ -140,11 +140,13 @@ When the session drops, the player reconnects by itself:
 1. It moves to `reconnecting` and emits `reconnecting` with the attempt number, from 1.
 2. It waits between attempts: 250 ms, doubling up to 5 s, each time ±20 %. While the page is hidden or offline it waits for it to come back, and that time doesn't count as an attempt.
 3. Once a session is up again, it emits `client` with the new client, returns to the state it was in, and emits `reconnected`.
-4. After `client.reconnectAttempts` failed attempts, 5 by default, it fails with `SESSION_LOST`.
+4. After `reconnectAttempts` failed attempts, 5 by default, it fails with `SESSION_LOST`.
 
 A GOAWAY from the relay moves the session the same way, to the URI the GOAWAY names. The first connection, in `init()`, retries the same way, without the events.
 
 Players on one page share the client, so they reconnect together. Elements and plugins that hold the client listen for `client` to pick up the new one.
+
+A player that uses a client you passed as `client` doesn't reconnect it. Listen for `sessionterminated` on `player.client`, then create a new client and a new player.
 
 `SESSION_LOST` is final for that player. To keep trying, destroy it and create a new one. With a `<video>` sink, wait for `destroy()` before the next player takes the element:
 
@@ -205,5 +207,5 @@ video.player?.on('warning', (warning) => console.warn(warning.code, warning.mess
 
 - [`PlayerError`](/ts/api/player/classes/PlayerError), [`PlayerErrorCode`](/ts/api/player/type-aliases/PlayerErrorCode) and [`PlayerErrorCategory`](/ts/api/player/type-aliases/PlayerErrorCategory)
 - [`PlayerState`](/ts/api/player/type-aliases/PlayerState) and [`PlayerEvents`](/ts/api/player/interfaces/PlayerEvents)
-- [`MOQtailPlayerOptions`](/ts/api/player/interfaces/MOQtailPlayerOptions), for `client.reconnectAttempts` and `catalogTimeoutMs`
+- [`MOQtailPlayerOptions`](/ts/api/player/interfaces/MOQtailPlayerOptions), for `reconnectAttempts` and `catalogTimeoutMs`
 - [`MOQtailVideoElement`](/ts/api/player/component/classes/MOQtailVideoElement)

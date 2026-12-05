@@ -92,7 +92,7 @@ Plugins run in two phases around the SETUP exchange. In the player's constructor
 
 ## One session per page
 
-Every player on a page shares one `MOQtailClient`. The first player to connect creates it, and the last one to leave disconnects it. Sharing needs the players to agree: the same origin, and the same client options, which include the SETUP parameters their plugins add. While the client is open, a player that wants another origin or other options fails with `UNSUPPORTED_ORIGIN`.
+Every player on a page shares one `MOQtailClient`. The first player to connect creates it, and the last one to leave disconnects it. Sharing needs the players to agree: the same origin, and the same client options, which include the SETUP parameters their plugins add. While the client is open, a player that wants another origin or other options fails with `UNSUPPORTED_ORIGIN`. A player given a client of your own uses that one instead, and leaves its session to you.
 
 When the session is lost, the client is recreated for every player at once, with backoff, up to `reconnectAttempts` times (5 by default). The players move to `reconnecting` and back. A GOAWAY from the relay moves the session to the address it names. An element's `context.client` is always the current client, so an element that listens to the client listens again on the player's `client` event after a reconnect.
 

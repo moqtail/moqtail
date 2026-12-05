@@ -22,21 +22,36 @@ await player.start()
 
 The constructor takes [`MOQtailPlayerOptions`](/ts/api/player/interfaces/MOQtailPlayerOptions). All of them are optional:
 
-| Option              | Default                     | What it does                                                                                         |
-| ------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `plugins`           | none                        | Plugins made with `definePlugin()`, such as `liveBuffer()`, `abr()` and `ssts()`                     |
-| `catalogTimeoutMs`  | `10000`                     | How long to wait for the catalog, or a track without one, before failing with `CATALOG_TIMEOUT`      |
-| `maxCatalogBytes`   | 16 MiB                      | The largest catalog the player reads                                                                 |
-| `preferredLanguage` | the browser's language      | The audio language to pick, as a BCP 47 tag                                                          |
-| `eventTimelines`    | none                        | The event timelines to deliver as `timelineevent` events: a list of catalog `eventType`s, or `'all'` |
-| `objectOrdering`    | a 150 ms window             | How media sources order the objects of each request                                                  |
-| `preferWorker`      | `true`                      | Runs decoding and canvas drawing in a worker, see [Run the player in a worker](/ts/player/worker)    |
-| `worker`            | the package's worker script | Starts the worker from your own script                                                               |
-| `client`            | —                           | `setupOptions`, `transportOptions` and `reconnectAttempts` (default 5) of the session                |
+| Option              | Default                     | What it does                                                                                           |
+| ------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `plugins`           | none                        | Plugins made with `definePlugin()`, such as `liveBuffer()`, `abr()` and `ssts()`                       |
+| `catalogTimeoutMs`  | `10000`                     | How long to wait for the catalog, or a track without one, before failing with `CATALOG_TIMEOUT`        |
+| `maxCatalogBytes`   | 16 MiB                      | The largest catalog the player reads                                                                   |
+| `preferredLanguage` | the browser's language      | The audio language to pick, as a BCP 47 tag                                                            |
+| `eventTimelines`    | none                        | The event timelines to deliver as `timelineevent` events: a list of catalog `eventType`s, or `'all'`   |
+| `objectOrdering`    | a 150 ms window             | How media sources order the objects of each request                                                    |
+| `preferWorker`      | `true`                      | Runs decoding and canvas drawing in a worker, see [Run the player in a worker](/ts/player/worker)      |
+| `worker`            | the package's worker script | Starts the worker from your own script                                                                 |
+| `client`            | —                           | The shared client's [options](/ts/client/connect) but `url`, or your own client                        |
+| `reconnectAttempts` | `5`                         | How many times the shared client reconnects, and a source retries a failed rendition, before giving up |
 
 The player installs no plugins by itself. List `liveBuffer()` to hold the live latency and `abr()` from `@moqtail/plugin-abr` to switch renditions, the two plugins `<moqtail-video>` installs.
 
 Every player on a page shares one session with the relay. While it is open, a player for another relay, or with other `client` options or plugins that add other SETUP parameters, throws `UNSUPPORTED_ORIGIN` from `source()`. [How the player works](/guide/concepts/player#one-session-per-page) explains why.
+
+To use one session for the player and the rest of your app, pass a `MOQtailClient` you opened as `client`. Call its `init()` first, and connect it to the relay of the player's source:
+
+```ts
+import { MOQtailClient } from 'moqtail'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
+
+const client = new MOQtailClient({ url: 'moqt://relay.moqtail.dev' })
+await client.init()
+
+const player = new MOQtailPlayer({ client, plugins: [liveBuffer()] })
+```
+
+The player uses that client as it is. It doesn't send the SETUP parameters of its plugins, so a plugin that needs one, such as `ssts()`, stays off unless you opened the client with them. The player never disconnects or reconnects your client. When its session ends, create a new client and a new player: listen for `sessionterminated` on `player.client`. The constructor throws a `TypeError` for a client whose `init()` hasn't finished.
 
 The constructor throws a `TypeError` for a plugin listed twice or a plugin config its factory rejects, and a `PlayerError` with `UNSUPPORTED_ORIGIN` when two plugins set one SETUP parameter to different values.
 
@@ -177,7 +192,7 @@ await player.pause()
 | `mediaSources`                      | The sources that play media, one per switching set, with `getRenditions()`, `switch()` and `selectRenditions()` |
 | `mediaSink`                         | The sink that plays: `currentTime`, `buffered`, `paused` and the live range                                     |
 | `sources`                           | Every source in the chain, the catalog's included                                                               |
-| `client`                            | The shared `MOQtailClient`. A reconnect replaces it and emits `client`.                                         |
+| `client`                            | The `MOQtailClient` in use: yours, else the shared one, which a reconnect replaces, emitting `client`.          |
 | `bufferController`, `abrController` | The plugins' buffer and ABR controllers while they are attached, on live streams                                |
 | `options`                           | The options given to the constructor                                                                            |
 

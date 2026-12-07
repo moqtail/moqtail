@@ -23,7 +23,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, 'src'),
+      '@': path.resolve(import.meta.dirname, 'src'),
     },
     // Hoisted deps such as lucide-react would otherwise pick up the workspace root's
     // React 18 (pulled in by client-js) instead of this app's React 19.

@@ -34,7 +34,7 @@ const SAMPLE_CTO = 0x800
 const TRAF_START = 8 + 16 + 8
 
 /**
- * The canonical CMAF chunk (draft-einarsson-moq-locmaf-01 §15): genBoxes, moof, mdat.
+ * The canonical CMAF chunk (draft-einarsson-moq-locmaf-02 §15): genBoxes, moof, mdat.
  * @throws LocmafError when a sample's CENC auxiliary information doesn't fit `saiz`.
  */
 export function canonicalChunk(chunk: Chunk, defaults: TrackDefaults): Uint8Array {
@@ -71,7 +71,8 @@ export function canonicalChunk(chunk: Chunk, defaults: TrackDefaults): Uint8Arra
     (flagsVary ? SAMPLE_FLAGS : 0) |
     (ctos ? SAMPLE_CTO : 0)
 
-  const version = chunk.compositionTimeOffsets.some((c) => c < 0) ? 1 : 0
+  // Version 1 throughout a video track without an edit list, so its chunks never mix versions (§15.6)
+  const version = defaults.videoWithoutEditList || chunk.compositionTimeOffsets.some((c) => c < 0) ? 1 : 0
   const records = chunk.sizes.flatMap((size, i) => [
     ...(durationsVary ? [chunk.durations[i]!] : []),
     ...(sizesVary ? [size] : []),
@@ -83,7 +84,7 @@ export function canonicalChunk(chunk: Chunk, defaults: TrackDefaults): Uint8Arra
   const trun = box('trun', u32((version << 24) | trFlags, n, 0, ...(firstFlags ? [chunk.flags[0]!] : []), ...records))
 
   const traf = [tfhd, tfdt, trun, ...encryption(chunk, TRAF_START + tfhd.length + tfdt.length + trun.length)]
-  const moof = box('moof', box('mfhd', u32(0, 0)), box('traf', ...traf))
+  const moof = box('moof', box('mfhd', u32(0, chunk.sequenceNumber)), box('traf', ...traf))
 
   new DataView(moof.buffer).setUint32(TRAF_START + tfhd.length + tfdt.length + 16, moof.length + 8)
 
@@ -173,21 +174,13 @@ function concat(...parts: Uint8Array[]): Uint8Array {
 if (import.meta.vitest) {
   const { test, expect } = import.meta.vitest
   const { Location } = await import('@/model/common/location')
-  const { findBox } = await import('@/player/elements/cmaf/bmff')
   const { locmafVectors } = await import('../../../../test/locmaf')
   const { Reference } = await import('./chunk')
   const { trackDefaults } = await import('./init')
 
-  // The seqnum-* vectors carry mfhd sequence numbers in fields IDs 18 and 20, defined after -01
-  const withoutSequenceNumber = (canonical: Uint8Array) => {
-    const copy = canonical.slice()
-    findBox(copy, ['moof', 'mfhd'])?.fill(0, 4, 8)
-    return copy
-  }
-
   test('every golden vector decodes to its canonical chunk', () => {
     const vectors = locmafVectors()
-    expect(vectors).toHaveLength(18)
+    expect(vectors).toHaveLength(20)
 
     for (const vector of vectors) {
       const defaults = trackDefaults(vector.init)
@@ -201,7 +194,7 @@ if (import.meta.vitest) {
           vector: vector.name,
           group,
           object,
-          bytes: withoutSequenceNumber(canonical),
+          bytes: canonical,
         })
       }
     }

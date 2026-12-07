@@ -25,7 +25,10 @@ import type {
 } from '@/model/messages'
 import { logger } from '@/util/logger'
 
-/** The requests that need nothing beyond their response. */
+/**
+ * @public
+ * The requests that need nothing beyond their response.
+ */
 export type RequestMessage = Publish | PublishNamespace | SubscribeNamespace | TrackStatus
 
 /**

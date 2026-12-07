@@ -26,7 +26,7 @@ Without `setup` or `negotiated`, the plugin counts as accepted. A feature is one
 | `element`           | an element definition       | A candidate source, transform or sink, as if passed to `registerElement()`.                                                                   |
 | `switch-source`     | a source element definition | Loaded by the catalog for each media switching set whose first track it accepts, as `ssts()` does.                                            |
 
-Active plugins are ranked by `priority`, lowest first (default 100), then by their order in `plugins`. `liveBuffer()` and `abr()` have priority `Infinity`, so a controller of yours wins over them.
+Active plugins are ranked by `priority`, lowest first (default 100), then by their order in `plugins`. `liveBuffer()` and the plugins of `@moqtail/plugin-abr` have priority `Infinity`, so a controller of yours wins over them.
 
 ### Offer an ABR controller
 

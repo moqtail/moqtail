@@ -33,15 +33,6 @@ export { MSE, Playout } from '@/player/elements'
 export { rangeAt } from '@/player/elements/mse/gaps'
 export { eachClient, followData } from '@/player/follow'
 export { liveBuffer, type LiveBufferConfig } from '@/player/plugins/buffer'
-export {
-  abr,
-  MlAbrController,
-  Action,
-  type MlAbrConfig,
-  type Decision,
-  type Observation,
-  type ModelBlob,
-} from '@/player/plugins/abr'
 export { ssts, SstsSource, SSTS_ALGORITHMS, type SstsAssignmentOptions, type SstsConfig } from '@/player/plugins/ssts'
 export type { MSEOptions } from '@/player/elements/mse/sink'
 export type { PlayoutOptions } from '@/player/elements/playout/sink'

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-/** The framing of a LOCMAF Object (draft-einarsson-moq-locmaf-01 §7–9): its elements and header fields. */
+/** The framing of a LOCMAF Object (draft-einarsson-moq-locmaf-02 §7–9): its elements and header fields. */
 
 import { FrozenByteBuffer } from '@/model/common/byte_buffer'
 
@@ -28,7 +28,7 @@ export type Fields = Map<number, bigint | Uint8Array>
 export type LocmafObject =
   { genBoxes: Uint8Array[]; full: boolean; fields: Fields; mdat: Uint8Array } | { raw: Uint8Array }
 
-/** Header field IDs (§10, Table 4). */
+/** Header field IDs (§10, Table 3). */
 export const Field = {
   sampleSizes: 1,
   sampleDescriptionIndex: 2,
@@ -46,6 +46,8 @@ export const Field = {
   sampleCount: 14,
   bytesOfProtectedData: 15,
   perSampleIVSize: 16,
+  sequenceNumber: 18,
+  sequenceNumberStep: 20,
   deleted: 27,
 } as const
 
@@ -138,8 +140,11 @@ function properties(block: Uint8Array, full: boolean): Fields {
     if (KNOWN.has(id)) fields.set(Number(id), value)
   }
 
-  if (full && fields.has(Field.deleted)) throw new LocmafError('A full header lists deletions')
-  if (!full && fields.has(Field.baseMediaDecodeTime)) throw new LocmafError('A delta header carries the BMDT')
+  // Fields restricted to the other header kind (§7.3)
+  const misplaced = full ? [Field.sequenceNumberStep, Field.deleted] : [Field.baseMediaDecodeTime, Field.sequenceNumber]
+  for (const id of misplaced) {
+    if (fields.has(id)) throw new LocmafError(`A ${full ? 'full' : 'delta'} header carries field ${id}`)
+  }
 
   return fields
 }
@@ -179,7 +184,7 @@ if (import.meta.vitest) {
   const malformed = (payload: Uint8Array) => expect(() => parseObject(payload)).toThrow(LocmafError)
 
   test('genBoxes, then a header whose unknown fields are skipped by parity, then the mdat', () => {
-    const block = encode(14, 1, 10, 9000, 18, 300, 19, 2, bytes(7, 7))
+    const block = encode(14, 1, 10, 9000, 22, 300, 19, 2, bytes(7, 7))
     const object = parseObject(encode(1, 8, type('prft'), bytes(1, 2, 3, 4), 2, block.length, block, bytes(9, 9)))
 
     expect(object).toEqual({
@@ -214,6 +219,8 @@ if (import.meta.vitest) {
     malformed(encode(2, 4, 14, 1, 14, 1))
     malformed(encode(2, 3, 27, 1, 12))
     malformed(encode(3, 2, 10, 0))
+    malformed(encode(3, 2, 18, 0))
+    malformed(encode(2, 2, 20, 0))
     malformed(encode(3, 3, 14))
     malformed(encode(2, 5, 1))
   })

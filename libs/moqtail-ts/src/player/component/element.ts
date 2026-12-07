@@ -22,8 +22,8 @@
 
 import { CustomVideoElement } from 'custom-media-element'
 import { MediaTracksMixin } from 'media-tracks'
+import { abr } from '@moqtail/plugin-abr'
 import {
-  abr,
   liveBuffer,
   MOQtailPlayer,
   PlayerError,

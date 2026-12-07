@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-import type { DataEvent } from '@/client/data_event'
-import type { PlayerState } from '@/player/state'
+import type { DataEvent } from 'moqtail/client'
+import type { PlayerState } from 'moqtail/player'
 import { RECENT, STARVED, WINDOW } from './features'
 import type { Arrival, KnownGroup, KnownObject } from './probe'
 

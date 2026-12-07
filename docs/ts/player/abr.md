@@ -4,10 +4,11 @@ description: Let the player switch video renditions as the bandwidth changes, pi
 
 # Control adaptive bitrate
 
-Use this page to change how the player picks the video rendition of a live stream. The `abr()` plugin does the picking. `<moqtail-video>` installs it by default. `MOQtailPlayer` installs no plugins, so you list it yourself:
+Use this page to change how the player picks the video rendition of a live stream. The `abr()` plugin from `@moqtail/plugin-abr` does the picking. `<moqtail-video>` installs it by default. `MOQtailPlayer` installs no plugins, so you list it yourself:
 
 ```ts
-import { MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
 const video = document.querySelector('video')!
 const player = new MOQtailPlayer({ plugins: [liveBuffer(), abr()] })
@@ -25,6 +26,23 @@ await player.start()
 - a media source switches renditions itself, as the sources of [`ssts()`](#let-the-relay-switch-with-ssts) do;
 - a rendition is picked by hand.
 
+## Pick a controller
+
+`abr()` is the default controller: the one that performs best, which can change between releases. To keep one controller, import its plugin from its own entry point:
+
+| Plugin    | From                     | Controller                                                        |
+| --------- | ------------------------ | ----------------------------------------------------------------- |
+| `mlAbr()` | `@moqtail/plugin-abr/ml` | A small neural network, described below. `abr()` is this one now. |
+
+```ts
+import { mlAbr } from '@moqtail/plugin-abr/ml'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
+
+const player = new MOQtailPlayer({ plugins: [liveBuffer(), mlAbr()] })
+```
+
+## How `mlAbr()` decides
+
 While attached, it does nothing while the viewer has paused, or while fewer than two renditions are selected or one has no known bitrate.
 
 A live stream starts on its middle rendition, so ABR can move either way. Every 500 ms a small neural network chooses one of four actions, among those that rules allow on that tick:
@@ -38,7 +56,7 @@ For its first 2 s of live video it stays put unless playback stalls. [How the pl
 
 ## Options
 
-`abr()` takes these options:
+`mlAbr()` takes these options. `abr()` takes the options of the controller it is, so for a fixed set of options, use `mlAbr()`:
 
 | Option       | Default         | Effect                                                                                                      |
 | ------------ | --------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -51,14 +69,15 @@ An invalid `tickMs` is a `TypeError` when the player is created.
 To log each decision with the name of its action:
 
 ```ts
-import { Action, MOQtailPlayer, abr, liveBuffer } from 'moqtail/player'
+import { Action, mlAbr } from '@moqtail/plugin-abr/ml'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
 
 const names = Object.fromEntries(Object.entries(Action).map(([name, value]) => [value, name]))
 
 const player = new MOQtailPlayer({
   plugins: [
     liveBuffer(),
-    abr({
+    mlAbr({
       onDecision: ({ action, observation }) => {
         console.log(names[action], { buffer: observation.forwardBuffer, throughput: observation.throughput })
       },
@@ -157,7 +176,8 @@ With sender-side track switching (SSTS), the relay picks the rendition: the play
 Add the `ssts()` plugin:
 
 ```ts
-import { MOQtailPlayer, abr, liveBuffer, ssts } from 'moqtail/player'
+import { abr } from '@moqtail/plugin-abr'
+import { MOQtailPlayer, liveBuffer, ssts } from 'moqtail/player'
 
 const player = new MOQtailPlayer({ plugins: [ssts(), liveBuffer(), abr()] })
 ```
@@ -172,7 +192,8 @@ On `<moqtail-video>`, set `config.plugins` to the same list.
 
 ## More information
 
-- [`abr`](/ts/api/player/variables/abr), [`MlAbrConfig`](/ts/api/player/interfaces/MlAbrConfig), [`Decision`](/ts/api/player/interfaces/Decision) and [`Observation`](/ts/api/player/interfaces/Observation)
+- [`@moqtail/plugin-abr`](/ts/api/plugin-abr/index/)
+- [`mlAbr`](/ts/api/plugin-abr/ml/variables/mlAbr), [`MlAbrConfig`](/ts/api/plugin-abr/ml/interfaces/MlAbrConfig), [`Decision`](/ts/api/plugin-abr/ml/interfaces/Decision) and [`Observation`](/ts/api/plugin-abr/ml/interfaces/Observation)
 - [`MediaSourceElement`](/ts/api/player/interfaces/MediaSourceElement) and [`Rendition`](/ts/api/player/interfaces/Rendition)
 - [`PlayerEvents`](/ts/api/player/interfaces/PlayerEvents)
 - [`ssts`](/ts/api/player/variables/ssts) and [`SstsConfig`](/ts/api/player/interfaces/SstsConfig)

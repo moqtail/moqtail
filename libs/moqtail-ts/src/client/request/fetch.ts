@@ -22,6 +22,10 @@ import { PendingRequest } from './pending'
 
 // TODO: add timeout mechanism for cancelled requests
 // (we cant know how many in-flight objects there are)
+/**
+ * @public
+ * A FETCH this side sent: awaiting it gives FETCH_OK or the REQUEST_ERROR, and `stream` carries its objects.
+ */
 export class FetchRequest extends PendingRequest<Fetch, FetchOk | RequestError> {
   readonly objects = new ObjectStream()
   readonly stream = this.objects.readable

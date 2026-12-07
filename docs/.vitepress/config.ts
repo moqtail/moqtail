@@ -16,7 +16,8 @@
 
 import { defineConfig, type DefaultTheme } from 'vitepress'
 import llmstxt, { copyOrDownloadAsMarkdownButtons } from 'vitepress-plugin-llms'
-import apiSidebar from '../ts/api/typedoc-sidebar.json'
+import apiSidebar from '../ts/api/typedoc-sidebar.json' with { type: 'json' }
+import abrApiSidebar from '../ts/api/plugin-abr/typedoc-sidebar.json' with { type: 'json' }
 
 const site = 'https://docs.moqtail.dev'
 const repo = 'https://github.com/moqtail/moqtail'
@@ -170,7 +171,15 @@ export default defineConfig({
           items: [
             { text: 'MSF URLs', link: '/ts/reference/msf-url' },
             { text: 'Bundle size', link: '/ts/reference/bundle-size' },
-            { text: 'API', link: '/ts/api/', collapsed: true, items: apiSidebar },
+            {
+              text: 'API',
+              link: '/ts/api/',
+              collapsed: true,
+              items: [
+                ...apiSidebar,
+                { text: '@moqtail/plugin-abr', link: '/ts/api/plugin-abr/', collapsed: true, items: abrApiSidebar },
+              ],
+            },
           ],
         },
       ],

@@ -26,7 +26,7 @@ use moqtail::model::data::full_track_name::FullTrackName;
 use moqtail_ssts::algorithms::backpressure::BACKPRESSURE_ALGORITHM_ID;
 use moqtail_ssts::{SetSnapshot, StreamSnapshot};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -175,19 +175,25 @@ pub struct SwitchingSetManager {
   /// gate caches its verdict against this counter, which it reads without
   /// taking this lock, so a change here invalidates what the gate cached.
   epoch: Arc<AtomicU64>,
-  /// The groups whose delivery an algorithm overtook: the new streams opened for
+  /// The groups whose delivery an algorithm overtook: the streams opened for
   /// them re-send media that was already partly delivered at another quality,
   /// so they are marked and an algorithm that measures congestion can leave them
-  /// out. The value is the deadline the decision asked for on the re-send, or
-  /// `None` when the request said nothing about deadlines and the set's
-  /// negotiated buffer stays in charge. Pruned with the group's last stream.
-  resent_groups: HashMap<(u64, u64), Option<u64>>,
-  /// The marked groups whose re-send the repair handed to a stream that was
-  /// already open: the head replay still owes that stream its beginning, so the
-  /// mark has to outlive the repair that ordered it. Kept apart from
-  /// `resent_groups` because these marks may end without ever being claimed by
-  /// a stream, and the close of the group's last stream is then what ends them.
-  deferred_marks: HashSet<(u64, u64)>,
+  /// out. Pruned with the last stream the group owes.
+  resent_groups: HashMap<(u64, u64), ResentGroup>,
+}
+
+/// What one overtaken group still owes the decision that overtook it.
+#[derive(Debug, Clone, Default)]
+struct ResentGroup {
+  /// The deadline the decision asked for on the re-send, or `None` when it said
+  /// nothing and the set's negotiated buffer stays in charge.
+  deadline_ms: Option<u64>,
+  /// Repairs for this group still running: a group repaired on several
+  /// subgroups is not settled until the last of them reports.
+  pending_repairs: usize,
+  /// The repair handed the re-send to a stream that opened ahead of the mark, so
+  /// that stream owes the head replay and not a replacement of its own.
+  deferred_to_live_stream: bool,
 }
 
 /// One live forwarding stream of a switching set.
@@ -268,45 +274,106 @@ impl SwitchingSetManager {
     let Some(live) = self.open_streams.remove(stream_id) else {
       return;
     };
+    let group = (live.set_id, live.group_id);
+    let Some(entry) = self.resent_groups.get(&group) else {
+      return;
+    };
+    // A repair still running has the last word on the mark: it may open the
+    // replacement, or defer the mark to a stream that is still open.
+    if entry.pending_repairs > 0 {
+      return;
+    }
+    let deferred = entry.deferred_to_live_stream;
     // The mark is wiped by the close of its last re-send stream, and only then.
     // An overtaken delivery closing must not wipe it: the re-send's own stream
     // is usually not open yet at that moment - the decision resets the old
     // delivery and the new one opens a tick later - and a group with no live
     // stream at that instant is not "re-send over", it is "re-send not
-    // started". Wiping then would leave the re-send's stream opening without
-    // the mark: no head replay for the subscriber, and the algorithm reading a
-    // fresh delivery where one was ordered.
-    let group = (live.set_id, live.group_id);
-    if live.resent
-      && !self
-        .open_streams
-        .values()
-        .any(|other| other.set_id == live.set_id && other.group_id == live.group_id && other.resent)
-    {
+    // started". A deferred mark ends with the group's last stream, because a
+    // stream that dies before replaying leaves nothing to claim it.
+    let ends = if live.resent {
+      let still_resent = self.has_open_resent_stream(live.set_id, live.group_id);
+      let still_owed = deferred && self.has_open_stream_for_group(live.set_id, live.group_id);
+      !still_resent && !still_owed
+    } else {
+      deferred && !self.has_open_stream_for_group(live.set_id, live.group_id)
+    };
+    if ends {
       self.resent_groups.remove(&group);
-      self.deferred_marks.remove(&group);
-      return;
-    }
-    // A mark the repair deferred is waiting on a stream that opened ahead of it,
-    // and that stream may die before carrying anything. Then nothing is left to
-    // claim the mark - no re-send stream exists and none will open off this
-    // repair - so the close of the group's last stream ends it. Without this the
-    // mark would mute the group's samples until the set went away.
-    if self.deferred_marks.contains(&group)
-      && !self
-        .open_streams
-        .values()
-        .any(|other| other.set_id == live.set_id && other.group_id == live.group_id)
-    {
-      self.resent_groups.remove(&group);
-      self.deferred_marks.remove(&group);
     }
   }
 
-  /// Say that this group's delivery was overtaken by a decision, so the streams
-  /// opened for it from now on re-send rather than deliver.
+  /// Whether a live stream of this group was opened as a re-send.
+  fn has_open_resent_stream(&self, set_id: u64, group_id: u64) -> bool {
+    self
+      .open_streams
+      .values()
+      .any(|s| s.set_id == set_id && s.group_id == group_id && s.resent)
+  }
+
+  /// Whether a live stream of this group opened ahead of the mark.
+  fn has_open_unmarked_stream(&self, set_id: u64, group_id: u64) -> bool {
+    self
+      .open_streams
+      .values()
+      .any(|s| s.set_id == set_id && s.group_id == group_id && !s.resent)
+  }
+
+  /// Whether this group has any live stream at all.
+  fn has_open_stream_for_group(&self, set_id: u64, group_id: u64) -> bool {
+    self
+      .open_streams
+      .values()
+      .any(|s| s.set_id == set_id && s.group_id == group_id)
+  }
+
+  /// Say that this group's delivery was overtaken, `pending_repairs` times over:
+  /// the streams opened for it from now on re-send rather than deliver. A second
+  /// supersede of the same group adds to the repairs already owed and takes the
+  /// newest deadline.
+  pub fn begin_group_resent(
+    &mut self,
+    set_id: u64,
+    group_id: u64,
+    deadline_ms: Option<u64>,
+    pending_repairs: usize,
+  ) {
+    let entry = self.resent_groups.entry((set_id, group_id)).or_default();
+    entry.deadline_ms = deadline_ms;
+    entry.pending_repairs = entry.pending_repairs.saturating_add(pending_repairs);
+    entry.deferred_to_live_stream = false;
+  }
+
+  /// `begin_group_resent` for a caller that has no repairs to wait on.
+  #[cfg(test)]
   pub fn mark_group_resent(&mut self, set_id: u64, group_id: u64, deadline_ms: Option<u64>) {
-    self.resent_groups.insert((set_id, group_id), deadline_ms);
+    self.begin_group_resent(set_id, group_id, deadline_ms, 0);
+  }
+
+  /// One repair of this group reported. The mark outlives it while another
+  /// repair is still owed, while a re-send stream is open, or - when
+  /// `defer_if_unclaimed` - while a stream that opened ahead of the mark is
+  /// still there to claim it.
+  pub fn finish_group_repair(&mut self, set_id: u64, group_id: u64, defer_if_unclaimed: bool) {
+    let group = (set_id, group_id);
+    if !self.resent_groups.contains_key(&group) {
+      return;
+    }
+    let has_resent = self.has_open_resent_stream(set_id, group_id);
+    let has_unmarked = self.has_open_unmarked_stream(set_id, group_id);
+    let has_any = has_resent || has_unmarked;
+
+    let should_remove = {
+      let entry = self.resent_groups.get_mut(&group).unwrap();
+      entry.pending_repairs = entry.pending_repairs.saturating_sub(1);
+      if defer_if_unclaimed && has_unmarked {
+        entry.deferred_to_live_stream = true;
+      }
+      entry.pending_repairs == 0 && !has_resent && !(entry.deferred_to_live_stream && has_any)
+    };
+    if should_remove {
+      self.resent_groups.remove(&group);
+    }
   }
 
   /// Note that a stream which opened before the mark is carrying the re-send
@@ -321,24 +388,10 @@ impl SwitchingSetManager {
     if let Some(live) = self.open_streams.get_mut(stream_id) {
       live.resent = true;
       // The mark now has a stream to end it, so nothing is waiting any more.
-      let group = (live.set_id, live.group_id);
-      self.deferred_marks.remove(&group);
+      if let Some(entry) = self.resent_groups.get_mut(&(live.set_id, live.group_id)) {
+        entry.deferred_to_live_stream = false;
+      }
     }
-  }
-
-  /// Drop a group's re-send mark when nothing is going to claim it: no stream
-  /// opened for it as a re-send, and no replay put one on the wire. Left in
-  /// place, it would mute the group's samples and shorten its discard deadline
-  /// until the set went away.
-  pub fn clear_group_resent(&mut self, set_id: u64, group_id: u64) {
-    self.resent_groups.remove(&(set_id, group_id));
-    self.deferred_marks.remove(&(set_id, group_id));
-  }
-
-  /// Record that the mark's repair handed the re-send to a stream that was
-  /// already open, and so did not put anything on the wire itself.
-  pub fn defer_mark_to_live_stream(&mut self, set_id: u64, group_id: u64) {
-    self.deferred_marks.insert((set_id, group_id));
   }
 
   /// Whether this group's delivery was overtaken, so the streams opened for it
@@ -354,8 +407,7 @@ impl SwitchingSetManager {
     self
       .resent_groups
       .get(&(set_id, group_id))
-      .copied()
-      .flatten()
+      .and_then(|entry| entry.deadline_ms)
   }
 
   /// The live streams of one set carrying a member above `keep`: what a
@@ -561,7 +613,6 @@ impl SwitchingSetManager {
       // The set is gone, and with it the meaning of its streams.
       self.open_streams.retain(|_, live| live.set_id != set_id);
       self.resent_groups.retain(|(set, _), _| *set != set_id);
-      self.deferred_marks.retain(|(set, _)| *set != set_id);
     }
   }
 
@@ -1415,8 +1466,8 @@ mod tests {
 
     let joined = StreamId::new_subgroup(42, 3, Some(0));
     manager.note_stream_opened(&joined, 1000);
-    manager.mark_group_resent(7, 3, Some(400));
-    manager.defer_mark_to_live_stream(7, 3);
+    manager.begin_group_resent(7, 3, Some(400), 1);
+    manager.finish_group_repair(7, 3, true);
     manager.note_stream_closed(&joined);
 
     assert!(
@@ -1437,8 +1488,8 @@ mod tests {
     let second = StreamId::new_subgroup(42, 3, Some(1));
     manager.note_stream_opened(&first, 1000);
     manager.note_stream_opened(&second, 1000);
-    manager.mark_group_resent(7, 3, Some(400));
-    manager.defer_mark_to_live_stream(7, 3);
+    manager.begin_group_resent(7, 3, Some(400), 1);
+    manager.finish_group_repair(7, 3, true);
 
     manager.note_stream_closed(&first);
     assert!(
@@ -1460,8 +1511,8 @@ mod tests {
 
     let joined = StreamId::new_subgroup(42, 3, Some(0));
     manager.note_stream_opened(&joined, 1000);
-    manager.mark_group_resent(7, 3, None);
-    manager.defer_mark_to_live_stream(7, 3);
+    manager.begin_group_resent(7, 3, None, 1);
+    manager.finish_group_repair(7, 3, true);
     manager.mark_stream_resent(&joined);
 
     assert!(manager.is_resent_group(7, 3), "the re-send is not over yet");
@@ -1478,9 +1529,9 @@ mod tests {
     let track = make_track("ns", "t");
     assign(&mut manager, &track, 42, 7, 100);
 
-    manager.mark_group_resent(7, 3, Some(400));
+    manager.begin_group_resent(7, 3, Some(400), 1);
     manager.mark_group_resent(7, 4, Some(400));
-    manager.clear_group_resent(7, 3);
+    manager.finish_group_repair(7, 3, false);
 
     assert!(!manager.is_resent_group(7, 3), "the unclaimed mark is gone");
     assert_eq!(manager.resent_deadline_ms(7, 3), None);
@@ -1521,5 +1572,277 @@ mod tests {
     manager.note_stream_opened(&stream, 1000);
     manager.note_stream_closed(&stream);
     assert_eq!(manager.resent_deadline_ms(7, 3), None);
+  }
+
+  /// A ladder with a low rung (track 1) and a high one (track 2), so a test can
+  /// step a group down one rung at a time.
+  fn ladder(manager: &mut SwitchingSetManager) {
+    assign(manager, &make_track("ns", "low"), 1, 3, 500);
+    assign(manager, &make_track("ns", "high"), 2, 3, 2000);
+  }
+
+  /// The live tail can open the replacement before the repair reports. The
+  /// mark then belongs to that stream, and the repair that put nothing on the
+  /// wire must not take it away.
+  #[test]
+  fn a_replacement_opened_before_the_repair_reports_keeps_the_mark() {
+    let mut manager = SwitchingSetManager::new();
+    ladder(&mut manager);
+
+    let overtaken = StreamId::new_subgroup(2, 5, Some(0));
+    manager.note_stream_opened(&overtaken, 1000);
+    manager.begin_group_resent(3, 5, Some(400), 1);
+    manager.note_stream_closed(&overtaken);
+
+    let replacement = StreamId::new_subgroup(1, 5, Some(0));
+    manager.note_stream_opened(&replacement, 2000);
+    manager.finish_group_repair(3, 5, false);
+
+    assert!(
+      manager.is_resent_group(3, 5),
+      "the replacement is still re-sending the group"
+    );
+    assert_eq!(manager.resent_deadline_ms(3, 5), Some(400));
+
+    manager.note_stream_closed(&replacement);
+    assert!(!manager.is_resent_group(3, 5));
+  }
+
+  /// A group repaired on two subgroups is settled when both repairs report, not
+  /// when the first one does.
+  #[test]
+  fn a_group_with_two_repairs_survives_the_first_one_reporting() {
+    let mut manager = SwitchingSetManager::new();
+    ladder(&mut manager);
+
+    manager.begin_group_resent(3, 5, Some(400), 2);
+    manager.finish_group_repair(3, 5, false);
+    assert!(
+      manager.is_resent_group(3, 5),
+      "the sibling repair has not reported yet"
+    );
+
+    manager.note_stream_opened(&StreamId::new_subgroup(1, 5, Some(0)), 2000);
+    let replacement = StreamId::new_subgroup(1, 5, Some(1));
+    manager.note_stream_opened(&replacement, 2100);
+    manager.finish_group_repair(3, 5, false);
+    assert!(
+      manager.is_resent_group(3, 5),
+      "the replacement owes the group until it closes"
+    );
+
+    manager.note_stream_closed(&replacement);
+    assert!(
+      manager.is_resent_group(3, 5),
+      "the other re-send stream is still open"
+    );
+    manager.note_stream_closed(&StreamId::new_subgroup(1, 5, Some(0)));
+    assert!(!manager.is_resent_group(3, 5));
+  }
+
+  /// Repairs that all fail to claim a stream leave nothing to wait on: the mark
+  /// goes with the last one to report.
+  #[test]
+  fn a_group_whose_repairs_all_fail_is_cleared() {
+    let mut manager = SwitchingSetManager::new();
+    ladder(&mut manager);
+
+    manager.begin_group_resent(3, 5, Some(400), 2);
+    manager.finish_group_repair(3, 5, false);
+    assert!(manager.is_resent_group(3, 5));
+    manager.finish_group_repair(3, 5, false);
+    assert!(
+      !manager.is_resent_group(3, 5),
+      "no stream claimed the group and no repair is left"
+    );
+    assert_eq!(manager.resent_deadline_ms(3, 5), None);
+  }
+
+  /// One subgroup defers to a stream that was already open while its sibling
+  /// claims nothing: the deferral is the group's, and outlives the sibling.
+  #[test]
+  fn a_deferral_survives_a_sibling_repair_that_claims_nothing() {
+    let mut manager = SwitchingSetManager::new();
+    ladder(&mut manager);
+
+    let joined = StreamId::new_subgroup(2, 5, Some(0));
+    manager.note_stream_opened(&joined, 1000);
+    manager.begin_group_resent(3, 5, Some(400), 2);
+    manager.finish_group_repair(3, 5, true);
+    manager.finish_group_repair(3, 5, false);
+    assert!(
+      manager.is_resent_group(3, 5),
+      "the deferred stream still owes the group its head replay"
+    );
+
+    manager.note_stream_closed(&joined);
+    assert!(!manager.is_resent_group(3, 5));
+  }
+
+  /// A stream that dies before its repair reports leaves nothing to claim the
+  /// mark, and the repair must end it there instead of leaving it to mute the
+  /// group until the set goes away.
+  #[test]
+  fn a_stream_that_dies_before_the_repair_reports_does_not_leak_the_mark() {
+    let mut manager = SwitchingSetManager::new();
+    ladder(&mut manager);
+
+    let joined = StreamId::new_subgroup(2, 5, Some(0));
+    manager.note_stream_opened(&joined, 1000);
+    manager.begin_group_resent(3, 5, Some(400), 1);
+    // The close arrives while the repair is still running, so the close alone
+    // decides nothing; the repair is what has to notice.
+    manager.note_stream_closed(&joined);
+
+    manager.finish_group_repair(3, 5, true);
+    assert!(
+      !manager.is_resent_group(3, 5),
+      "there is no stream left to defer to, so the mark is dropped"
+    );
+  }
+
+  /// The same race with the stream claimed first: the claim is gone with the
+  /// stream, so the deferral must not survive into a later supersede of the
+  /// group.
+  #[test]
+  fn a_claim_that_closes_before_the_repair_reports_leaves_no_deferral() {
+    let mut manager = SwitchingSetManager::new();
+    ladder(&mut manager);
+
+    let joined = StreamId::new_subgroup(2, 5, Some(0));
+    manager.note_stream_opened(&joined, 1000);
+    manager.begin_group_resent(3, 5, Some(400), 1);
+    manager.mark_stream_resent(&joined);
+    manager.note_stream_closed(&joined);
+    manager.finish_group_repair(3, 5, true);
+    assert!(!manager.is_resent_group(3, 5));
+
+    // A later supersede of the same group starts from nothing: the second
+    // repair is the only thing keeping the mark, and it takes the new deadline.
+    manager.begin_group_resent(3, 5, Some(200), 1);
+    assert_eq!(manager.resent_deadline_ms(3, 5), Some(200));
+    manager.finish_group_repair(3, 5, false);
+    assert!(
+      !manager.is_resent_group(3, 5),
+      "no stale deferral keeps the second supersede's mark alive"
+    );
+  }
+
+  /// A second supersede reaches a group whose re-send stream is still open. The
+  /// mark has to outlive that stream's close, or the rung the second decision
+  /// chose never opens marked and never replays its head.
+  #[test]
+  fn a_second_supersede_survives_the_close_of_the_first_re_send() {
+    let mut manager = SwitchingSetManager::new();
+    ladder(&mut manager);
+
+    // First supersede: the reuse lands on the high rung and opens marked.
+    let first = StreamId::new_subgroup(2, 5, Some(0));
+    manager.begin_group_resent(3, 5, None, 1);
+    manager.note_stream_opened(&first, 1000);
+    manager.finish_group_repair(3, 5, false);
+    assert!(manager.is_resent_group(3, 5));
+
+    manager.begin_group_resent(3, 5, Some(200), 1);
+    manager.note_stream_closed(&first);
+    assert!(
+      manager.is_resent_group(3, 5),
+      "the second repair has not reported yet"
+    );
+    assert_eq!(manager.resent_deadline_ms(3, 5), Some(200));
+
+    let second = StreamId::new_subgroup(1, 5, Some(0));
+    manager.note_stream_opened(&second, 2000);
+    assert!(
+      manager.stream_table(2100).iter().any(|s| s.resent),
+      "the rung the second decision chose opens as a re-send"
+    );
+
+    manager.finish_group_repair(3, 5, false);
+    manager.note_stream_closed(&second);
+    assert!(!manager.is_resent_group(3, 5));
+  }
+
+  /// The same second supersede, this time over a mark deferred to a stream that
+  /// opened ahead of the first one: the deferral dies with that stream, the
+  /// second supersede's repair does not.
+  #[test]
+  fn a_second_supersede_outlives_the_deferred_stream_it_closes() {
+    let mut manager = SwitchingSetManager::new();
+    ladder(&mut manager);
+
+    let joined = StreamId::new_subgroup(2, 5, Some(0));
+    manager.note_stream_opened(&joined, 1000);
+    manager.begin_group_resent(3, 5, None, 1);
+    manager.finish_group_repair(3, 5, true);
+    assert!(manager.is_resent_group(3, 5));
+
+    manager.begin_group_resent(3, 5, Some(200), 1);
+    manager.note_stream_closed(&joined);
+    assert!(
+      manager.is_resent_group(3, 5),
+      "the second repair is still owed, so its mark stays"
+    );
+    assert_eq!(manager.resent_deadline_ms(3, 5), Some(200));
+
+    manager.note_stream_opened(&StreamId::new_subgroup(1, 5, Some(0)), 2000);
+    assert!(
+      manager.stream_table(2100).iter().any(|s| s.resent),
+      "the second decision's rung opens as a re-send"
+    );
+  }
+
+  /// A deferred subgroup and a finished re-send on another subgroup are one
+  /// group: the mark ends with whichever of the two still owes it.
+  #[test]
+  fn a_deferral_outlives_a_sibling_subgroups_finished_re_send() {
+    let mut manager = SwitchingSetManager::new();
+    ladder(&mut manager);
+
+    // Subgroup 0 joined before the decision, so its stream opened unmarked.
+    let joined = StreamId::new_subgroup(2, 5, Some(0));
+    manager.note_stream_opened(&joined, 1000);
+    manager.begin_group_resent(3, 5, Some(400), 2);
+    manager.finish_group_repair(3, 5, true);
+
+    // Subgroup 1 opens a replacement and finishes its share of the repair.
+    let replacement = StreamId::new_subgroup(2, 5, Some(1));
+    manager.note_stream_opened(&replacement, 1100);
+    manager.finish_group_repair(3, 5, false);
+    manager.note_stream_closed(&replacement);
+    assert!(
+      manager.is_resent_group(3, 5),
+      "subgroup 0 still owes the group its head replay"
+    );
+
+    // Claiming it moves the debt to the stream, whose close ends the mark.
+    manager.mark_stream_resent(&joined);
+    manager.note_stream_closed(&joined);
+    assert!(!manager.is_resent_group(3, 5));
+  }
+
+  /// The same shape with the deferred stream dying first: it never claimed the
+  /// re-send, so its close is what ends the mark.
+  #[test]
+  fn a_deferred_subgroup_that_dies_ends_the_mark_its_sibling_left() {
+    let mut manager = SwitchingSetManager::new();
+    ladder(&mut manager);
+
+    let joined = StreamId::new_subgroup(2, 5, Some(0));
+    manager.note_stream_opened(&joined, 1000);
+    manager.begin_group_resent(3, 5, Some(400), 2);
+    manager.finish_group_repair(3, 5, true);
+
+    let replacement = StreamId::new_subgroup(2, 5, Some(1));
+    manager.note_stream_opened(&replacement, 1100);
+    manager.finish_group_repair(3, 5, false);
+    manager.note_stream_closed(&replacement);
+    assert!(manager.is_resent_group(3, 5));
+
+    manager.note_stream_closed(&joined);
+    assert!(
+      !manager.is_resent_group(3, 5),
+      "nothing is left to replay the group's head"
+    );
   }
 }

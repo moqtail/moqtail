@@ -405,6 +405,13 @@ async fn supersede_overtaken(
   repaired_groups.sort_unstable();
   repaired_groups.dedup();
 
+  // A group overtaken on two subgroups owes two repairs, and its mark has to
+  // outlive the first of them reporting.
+  let mut repairs_per_group: HashMap<u64, usize> = HashMap::new();
+  for (group_id, _, _) in &repairs {
+    *repairs_per_group.entry(*group_id).or_default() += 1;
+  }
+
   let mut flipped = 0usize;
   {
     let mut group_decisions = client.ssts.group_decisions.write().await;
@@ -433,7 +440,12 @@ async fn supersede_overtaken(
     );
     client
       .ssts
-      .mark_group_resent(set_id, *group_id, request.resend_deadline_ms)
+      .begin_group_resent(
+        set_id,
+        *group_id,
+        request.resend_deadline_ms,
+        repairs_per_group.get(group_id).copied().unwrap_or(0),
+      )
       .await;
   }
 
@@ -470,27 +482,28 @@ async fn supersede_overtaken(
           objects = replayed,
           "SSTS: repaired an overtaken group from the cache"
         );
+        client
+          .ssts
+          .finish_group_repair(set_id, group_id, false)
+          .await;
         return;
       }
       // Nothing was replayed: the cache lost the head between planning and the
       // replay, the subscription finished, the group was already sent, or a
-      // stream opened the replacement first. Only that last one still needs the
-      // mark, because it is what makes that stream replay its head; in the other
-      // cases no stream will ever claim it, and it would outlive the group.
+      // live stream opened the replacement first. Tell the switching set
+      // whether an unmarked stream still owes a head replay; `finish_group_repair`
+      // keeps the mark if that deferral, an open re-send stream, or a sibling
+      // repair still needs it, and drops it otherwise.
       let stream_id = StreamId::new_subgroup(track_id, group_id, subgroup_id);
-      if target_subscription
+      let pending = target_subscription
         .read()
         .await
         .head_replay_pending(&stream_id)
-        .await
-      {
-        // A stream opened ahead of the mark still owes the group its head
-        // replay, so the mark stays - deferred to that stream, and ended by it
-        // if it closes before replaying.
-        client.ssts.defer_resent_mark(set_id, group_id).await;
-      } else {
-        client.ssts.clear_group_resent(set_id, group_id).await;
-      }
+        .await;
+      client
+        .ssts
+        .finish_group_repair(set_id, group_id, pending)
+        .await;
     });
   }
 

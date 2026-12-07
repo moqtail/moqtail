@@ -268,6 +268,9 @@ impl SstsState {
   /// `on_stream_closed` for it as well, or the set's depth never comes back
   /// down and the algorithms read a queue that no longer exists.
   pub async fn on_stream_opened(&self, stream_id: &StreamId) {
+    if !self.enabled() {
+      return;
+    }
     let now_ms = self.now_ms();
     self
       .switching_sets
@@ -279,6 +282,9 @@ impl SstsState {
   /// A forwarding stream of this relay track ended: finished, reset, or
   /// stopped by the peer.
   pub async fn on_stream_closed(&self, stream_id: &StreamId) {
+    if !self.enabled() {
+      return;
+    }
     self
       .switching_sets
       .write()
@@ -286,16 +292,7 @@ impl SstsState {
       .note_stream_closed(stream_id);
   }
 
-  /// How long a forwarding stream of this relay track may linger after its
-  /// group ended, when the subscriber negotiated a buffer for its set.
-  ///
-  /// `None` means the track is not in a switching set, its set runs the
-  /// default algorithm, or no buffer was negotiated, and the caller's
-  /// configured timeout applies. Negotiating a buffer is how a subscriber says
-  /// it has somewhere to put late media; without that the operator's setting
-  /// stays the answer, so turning the feature on cannot silently start
-  /// discarding data for a subscriber that never asked for switching.
-  /// The live streams of `set_id` that carry a member other than `keep`, i.e.
+  /// The live streams of `set_id` that carry a member above `keep`, i.e.
   /// the deliveries an algorithm overtook when it selected `keep`. Group id
   /// first, ascending.
   pub(crate) async fn overtaken_streams(
@@ -307,20 +304,23 @@ impl SstsState {
     sets.streams_above(set_id, keep_track)
   }
 
-  /// Record that a group's delivery was overtaken, so the streams opened for it
-  /// from now on are reported to the algorithms as re-sends rather than as new
-  /// congestion, and carry the deadline the decision asked the re-send to meet.
-  pub(crate) async fn mark_group_resent(
+  /// Record that a group's delivery was overtaken `pending_repairs` times over,
+  /// so the streams opened for it from now on are reported to the algorithms as
+  /// re-sends rather than as new congestion, and carry the deadline the decision
+  /// asked the re-send to meet.
+  pub(crate) async fn begin_group_resent(
     &self,
     set_id: u64,
     group_id: u64,
     deadline_ms: Option<u64>,
+    pending_repairs: usize,
   ) {
-    self
-      .switching_sets
-      .write()
-      .await
-      .mark_group_resent(set_id, group_id, deadline_ms);
+    self.switching_sets.write().await.begin_group_resent(
+      set_id,
+      group_id,
+      deadline_ms,
+      pending_repairs,
+    );
   }
 
   /// Whether this track's copy of `group_id` is a re-send of an overtaken
@@ -343,24 +343,21 @@ impl SstsState {
       .mark_stream_resent(stream_id);
   }
 
-  /// Record that a group's mark is waiting on a stream that opened ahead of it:
-  /// that stream's head replay is still owed, and if it closes first the mark
-  /// goes with it.
-  pub(crate) async fn defer_resent_mark(&self, set_id: u64, group_id: u64) {
+  /// Report that one repair of this group has finished, telling the mark
+  /// whether a stream that was already open still owes it the head replay. The
+  /// mark stays while another repair is owed, a re-send stream is open, or that
+  /// stream is still there to claim it; otherwise it ends here.
+  pub(crate) async fn finish_group_repair(
+    &self,
+    set_id: u64,
+    group_id: u64,
+    defer_if_unclaimed: bool,
+  ) {
     self
       .switching_sets
       .write()
       .await
-      .defer_mark_to_live_stream(set_id, group_id);
-  }
-
-  /// Drop a re-send mark that no stream will claim.
-  pub(crate) async fn clear_group_resent(&self, set_id: u64, group_id: u64) {
-    self
-      .switching_sets
-      .write()
-      .await
-      .clear_group_resent(set_id, group_id);
+      .finish_group_repair(set_id, group_id, defer_if_unclaimed);
   }
 
   /// The full track name carrying this relay track, when it is in a switching

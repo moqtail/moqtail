@@ -543,6 +543,14 @@ impl MOQTClient {
 
           send_stream.set_priority(priority);
           let s = Arc::new(Mutex::new(SendStream::new(send_stream)));
+          // Register with the switching set before the stream is visible in
+          // the map: once it is there, a concurrent `get_stream`,
+          // `release_stream` or `reset_stream` could observe and remove it
+          // while `SwitchingSetManager::open_streams` has never heard of it,
+          // leaving a closed stream the set still counts. Taking
+          // `switching_sets` under the `send_streams` write lock keeps the
+          // `send_streams -> switching_sets` order.
+          self.ssts.on_stream_opened(&stream_key.stream_id).await;
           entry.insert(s.clone());
           debug!(
             "open_stream | added send_stream to send streams ({}) connection_id: {}",
@@ -569,10 +577,6 @@ impl MOQTClient {
       return Ok(send_stream);
     }
 
-    // Only the creator counts against the switching set, mirroring the
-    // release on every path that drops the stream from the map.
-    self.ssts.on_stream_opened(&stream_key.stream_id).await;
-
     trace!(
       "open_stream |  writing to stream ({}) connection_id: {}",
       stream_key, self.connection_id
@@ -598,11 +602,9 @@ impl MOQTClient {
           stream_key, self.connection_id
         );
 
-        // remove this from the streams
-        let send_stream_map = self.get_stream_map(stream_key);
-        let mut send_streams = send_stream_map.write().await;
-        send_streams.remove(stream_key);
-        self.ssts.on_stream_closed(&stream_key.stream_id).await;
+        // remove this from the streams; releasing through the same path as a
+        // concurrent release or reset keeps `on_stream_closed` to one call
+        self.release_stream(stream_key).await;
 
         return Err(anyhow::anyhow!(
           "Failed to write header payload to send stream ({}): {:?} connection_id: {}",
@@ -841,11 +843,17 @@ impl MOQTClient {
     }
 
     if let Some(s) = send_stream {
-      let written: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
       // Everything below is here for a switching set, which is the only thing
       // that can cancel a delivery between objects. A relay running no SSTS
       // writes the object and pays for none of it.
       let ssts = self.ssts_enabled();
+      // Measured before `write_all_chunks` takes the chunks apart, and only
+      // when a switching set will use the count.
+      let written: u64 = if ssts {
+        chunks.iter().map(|chunk| chunk.len() as u64).sum()
+      } else {
+        0
+      };
       if ssts {
         // A decision can cancel this delivery between objects: a supersede
         // resets the stream and takes it out of the map while this loop still

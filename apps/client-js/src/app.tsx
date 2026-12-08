@@ -283,14 +283,17 @@ export function App() {
     logger.info('app', `connect: ${url}`);
     setCanvasSrc(features.canvas ? url : undefined);
     if (features.canvas) {
-      video.removeAttribute('src');
+      video.source = null;
       return;
     }
-    // Read when the element loads, so they're set before `src`
-    video.config = features.ssts ? { plugins: [ssts(), liveBuffer()] } : undefined;
-    video.toggleAttribute('switch-from', features.switchFrom && !features.ssts);
-    if (video.getAttribute('src') === url) video.load();
-    else video.src = url;
+    const previous = video.player;
+    video.source = {
+      src: url,
+      switchFrom: features.switchFrom && !features.ssts,
+      engine: features.ssts ? { moqtail: { plugins: [ssts(), liveBuffer()] } } : undefined,
+    };
+    // An unchanged source keeps its player: Connect reconnects
+    if (previous && video.player === previous) video.load();
 
     const current = video.player;
     if (!current) return; // the element reports why with `error`
@@ -309,14 +312,14 @@ export function App() {
   const handleFeatureChange = useCallback(
     (feature: keyof Features, on: boolean) => {
       setFeatures(f => ({ ...f, [feature]: on }));
-      const playing = videoRef.current?.hasAttribute('src') || canvasSrc !== undefined;
+      const playing = Boolean(videoRef.current?.src) || canvasSrc !== undefined;
       if (playing) setReload(n => n + 1);
     },
     [canvasSrc],
   );
 
   const disposePlayer = useCallback(() => {
-    videoRef.current?.removeAttribute('src');
+    if (videoRef.current) videoRef.current.source = null;
     setCanvasSrc(undefined);
     resetPlayback('idle');
   }, [resetPlayback]);

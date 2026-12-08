@@ -23,10 +23,10 @@ Vite creates a small TypeScript app in the `my-player` folder.
 ## 2. Install the package
 
 ```sh
-npm install moqtail custom-media-element media-tracks
+npm install moqtail @videojs/media
 ```
 
-`custom-media-element` and `media-tracks` are optional peer dependencies of `moqtail`. Only `<moqtail-video>` needs them.
+`@videojs/media` is an optional peer dependency of `moqtail`. Only `<moqtail-video>` needs it.
 
 ## 3. Keep Vite from pre-bundling moqtail
 

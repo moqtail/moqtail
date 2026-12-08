@@ -1,15 +1,15 @@
 ---
-description: Register the <moqtail-video> element, give it an MSF URL and player options, and read its renditions, player and events.
+description: Register the <moqtail-video> element, give it a source and player options, and read its renditions, player and events.
 ---
 
 # Use `<moqtail-video>`
 
-Use `<moqtail-video>` to play a stream wherever a `<video>` fits. It takes an MSF URL in `src`, builds a `MOQtailPlayer` that plays on a `<video>` in its shadow root, and forwards the media element API, so code and player UIs written for a `<video>` work with it.
+Use `<moqtail-video>` to play a stream wherever a `<video>` fits. It takes an MSF URL in `src`, builds a `MOQtailPlayer` that plays on a `<video>` in its shadow root, and forwards the playback members of the media element API that Video.js v10 media elements forward. Player UIs written for a `<video>` work with it. Members outside playback, such as `networkState`, `mediaKeys` and `requestVideoFrameCallback()`, are not on the element.
 
-It needs the optional peer dependencies of `moqtail`:
+It needs the optional peer dependency `@videojs/media`:
 
 ```sh
-npm install moqtail custom-media-element media-tracks
+npm install moqtail @videojs/media
 ```
 
 [Install the library](/ts/install) covers the bundler setting the player needs.
@@ -48,32 +48,38 @@ When the element loads a source:
 
 The element reads these attributes itself:
 
-| Attribute     | Effect                                                                                                                 |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `src`         | The MSF URL to play. A change reloads.                                                                                 |
-| `switch-from` | Switches renditions with SWITCH_FROM, which moves the subscription to the new track, instead of a second subscription. |
-| `autoplay`    | Plays as soon as the source loads.                                                                                     |
-| `preload`     | `none` connects on `play()` only.                                                                                      |
+| Attribute  | Effect                                 |
+| ---------- | -------------------------------------- |
+| `src`      | The MSF URL to play. A change reloads. |
+| `autoplay` | Plays as soon as the source loads.     |
+| `preload`  | `none` connects on `play()` only.      |
 
-`switch-from` is read on each load, so set it before `src`. The MOQtail relay supports SWITCH_FROM. The element passes the other standard media attributes to its inner `<video>`: `muted`, `controls`, `playsinline`, `poster`, `loop`, `crossorigin`, `controlslist`, `autopictureinpicture`, `disablepictureinpicture` and `disableremoteplayback`.
+The element passes the other standard media attributes to its inner `<video>`: `muted`, `controls`, `playsinline`, `poster`, `loop`, `crossorigin`, `controlslist`, `autopictureinpicture`, `disablepictureinpicture` and `disableremoteplayback`.
 
 ## Pass player options
 
-`config` takes the [`MOQtailPlayerOptions`](/ts/api/player/interfaces/MOQtailPlayerOptions) of the player the element builds:
+`source` says what to play and how, in the shape Video.js v10's media elements share. It takes:
+
+- `src`, the MSF URL. It and the `src` attribute set each other.
+- `switchFrom`, to switch renditions with SWITCH_FROM, which moves the subscription to the new track, instead of a second subscription. The MOQtail relay supports SWITCH_FROM.
+- `engine.moqtail`, the [`MOQtailPlayerOptions`](/ts/api/player/interfaces/MOQtailPlayerOptions) of the player the element builds.
 
 ```ts
 import type { MOQtailVideoElement } from 'moqtail/player/component'
 
 const video = document.querySelector<MOQtailVideoElement>('moqtail-video')!
-video.config = { catalogTimeoutMs: 5000 }
-video.load()
+video.source = {
+  src: 'moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog',
+  switchFrom: true,
+  engine: { moqtail: { catalogTimeoutMs: 5000 } },
+}
 ```
 
-The element reads `config` when it loads a source, so set it before `src`, or call `load()` after it, as above. Changing `config` alone doesn't restart playback. A `config` set on the element before `defineMOQtailVideo()` runs is kept.
+Setting `source` fires `sourcechange`. When any of its fields differs from the last `source`, the element reloads; an equal one, such as a new object with the same fields, doesn't. Setting `src` alone keeps the rest of `source`. A `source` set on the element before `defineMOQtailVideo()` runs is kept.
 
 ### Choose the plugins
 
-When `config.plugins` is unset, the element installs two plugins: `liveBuffer()`, which holds the live latency, and `abr()` from `@moqtail/plugin-abr`, which switches renditions. A list replaces both, so list the ones you want to keep:
+When `engine.moqtail.plugins` is unset, the element installs two plugins: `liveBuffer()`, which holds the live latency, and `abr()` from `@moqtail/plugin-abr`, which switches renditions. A list replaces both, so list the ones you want to keep:
 
 ```ts
 import { abr } from '@moqtail/plugin-abr'
@@ -81,10 +87,12 @@ import { liveBuffer } from 'moqtail/player'
 import type { MOQtailVideoElement } from 'moqtail/player/component'
 
 const video = document.createElement('moqtail-video') as MOQtailVideoElement
-video.config = { plugins: [liveBuffer({ targetLatency: 2 }), abr()] }
 video.muted = true
 video.autoplay = true
-video.src = 'moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog'
+video.source = {
+  src: 'moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog',
+  engine: { moqtail: { plugins: [liveBuffer({ targetLatency: 2 }), abr()] } },
+}
 document.body.append(video)
 ```
 
@@ -92,7 +100,7 @@ To play without ABR, list `liveBuffer()` alone. An empty list plays with no plug
 
 ## Pick a rendition
 
-The element lists the renditions of the playing video and audio in `videoRenditions` and `audioRenditions`, as [media-tracks](https://github.com/muxinc/media-elements/tree/main/packages/media-tracks) defines them. They fill once the catalog is read. Each rendition has the `id` (the track name), `codec`, `bitrate`, and for video `width`, `height` and `frameRate`.
+The element lists the renditions of the playing video and audio in `videoRenditions` and `audioRenditions`, as [media-tracks](https://github.com/muxinc/media-elements/tree/main/packages/media-tracks) defines them, through Video.js's port of it. They fill once the catalog is read. Each rendition has the `id` (the track name), `codec`, `bitrate`, and for video `width`, `height` and `frameRate`.
 
 ```ts
 for (const rendition of video.videoRenditions) {
@@ -129,9 +137,10 @@ video.src = 'moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog'
 
 ## Listen for events
 
-The element fires the media events of its inner `<video>`, such as `playing`, `pause`, `waiting`, `timeupdate` and `ended`, and two of its own:
+The element fires the media events of its inner `<video>`, such as `playing`, `pause`, `waiting`, `timeupdate` and `ended`, and three of its own:
 
 - `error`, when the player fails. `video.error` holds a `MediaError` with the player error's message. The inner `<video>`'s own errors are not fired: the player recovers from those, and reports the ones it can't.
+- `sourcechange`, when `video.source` is set.
 - `streamtypechange`, when `video.streamType` changes to `live`, `on-demand` or back to `unknown`.
 
 ```ts
@@ -146,6 +155,6 @@ For live streams the element also has `liveEdgeStart` and `targetLiveWindow`, wh
 ## More information
 
 - [`defineMOQtailVideo`](/ts/api/player/component/functions/defineMOQtailVideo) and [`MOQtailVideoElement`](/ts/api/player/component/classes/MOQtailVideoElement)
-- [`MOQtailPlayerOptions`](/ts/api/player/interfaces/MOQtailPlayerOptions)
+- [`MOQtailSource`](/ts/api/player/component/interfaces/MOQtailSource) and [`MOQtailPlayerOptions`](/ts/api/player/interfaces/MOQtailPlayerOptions)
 - [Use `MOQtailPlayer`](/ts/player/player), for what the element doesn't expose, such as a `<canvas>`
 - [Tune live latency](/ts/player/latency) and [Control adaptive bitrate](/ts/player/abr)

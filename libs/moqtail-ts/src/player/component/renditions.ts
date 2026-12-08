@@ -28,7 +28,7 @@ import type {
   VideoRendition,
   VideoRenditionList,
   VideoTrack,
-} from 'media-tracks'
+} from '@videojs/media/media-tracks'
 import {
   CapabilityCode,
   type MediaSourceElement,

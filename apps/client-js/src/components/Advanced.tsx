@@ -72,7 +72,7 @@ const ELEMENT_EVENTS = [
   ...['loadedmetadata', 'durationchange', 'playing', 'pause', 'waiting', 'stalled'],
   ...['seeking', 'seeked', 'ratechange', 'ended', 'streamtypechange', 'error'],
 ];
-const RENDITION_EVENTS = ['addrendition', 'removerendition', 'change'];
+const RENDITION_EVENTS = ['addrendition', 'removerendition', 'change'] as const;
 const READY_STATES = ['nothing', 'metadata', 'current data', 'future data', 'enough data'];
 const TONES: Record<Tone, string> = {
   element: 'text-neutral-300',

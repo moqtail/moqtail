@@ -1,0 +1,21 @@
+{
+  "name": "videojs-preact",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "format": "prettier --check ."
+  },
+  "dependencies": {
+    "@videojs/react": "^10.8.0",
+    "preact": "^11.2.0"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.10.6",
+    "typescript": "~6.0.3",
+    "vite": "^8.3.7"
+  }
+}

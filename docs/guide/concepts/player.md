@@ -60,7 +60,7 @@ It then loads one source for the video set and one for the audio set, and one fo
 
 A media source plays one switching set on one source pad. On a live stream it subscribes from the start of the next group. On demand it fetches from the start. With ranges in the URL, it requests just those. Its subscriptions run at priority 128, below the catalog.
 
-It plays one rendition at a time and switches between them at group boundaries, where the new track can be decoded from its first object. By default a switch is a new SUBSCRIBE. With the `switchFrom` option (the `switch-from` attribute of `<moqtail-video>`), the new SUBSCRIBE carries SWITCH_FROM, and the relay stops the old track where the new one starts. In a fast switching set, a ladder of tracks that differ only in `keyframeSpacing` counts as one rendition. A switch enters the ladder at the track whose next switch point comes first, then moves up to the track with the longest GOP.
+It plays one rendition at a time and switches between them at group boundaries, where the new track can be decoded from its first object. By default a switch is a new SUBSCRIBE. With the `switchFrom` option (`source.switchFrom` on `<moqtail-video>`), the new SUBSCRIBE carries SWITCH_FROM, and the relay stops the old track where the new one starts. In a fast switching set, a ladder of tracks that differ only in `keyframeSpacing` counts as one rendition. A switch enters the ladder at the track whose next switch point comes first, then moves up to the track with the longest GOP.
 
 ## Sinks
 
@@ -110,7 +110,7 @@ The **buffer controller** holds the latency. The built-in `liveBuffer()` reads t
 
 The **ABR controller** picks the video rendition. `abr()`, from the `@moqtail/plugin-abr` package, is the default controller. Today it decides every 500 ms with a small neural network whether to step down, stay, step up or probe. To probe, it fetches recently received objects again at priority 200, below live media, to see whether the link has room for the next rendition. The player detaches it while a source switches by itself, as SSTS sources do, and while you have picked a rendition by hand. See [Adaptive bitrate](/ts/player/abr).
 
-Only the first active buffer controller and the first active ABR controller are used. `liveBuffer()` and the plugins of `@moqtail/plugin-abr` have priority `Infinity`, so any other buffer or ABR controller wins over them. `MOQtailPlayer` installs no plugins, so it has no controllers until you list them. `<moqtail-video>` installs both, unless its `config.plugins` lists others.
+Only the first active buffer controller and the first active ABR controller are used. `liveBuffer()` and the plugins of `@moqtail/plugin-abr` have priority `Infinity`, so any other buffer or ABR controller wins over them. `MOQtailPlayer` installs no plugins, so it has no controllers until you list them. `<moqtail-video>` installs both, unless its `source.engine.moqtail.plugins` lists others.
 
 ## Plugins and features
 

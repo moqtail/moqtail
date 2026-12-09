@@ -14,10 +14,10 @@
 
 use crate::cli::{CliFilter, DeliveryMode};
 use crate::connection::MoqConnection;
-use crate::filter_spec::{check_limit, object_filter};
-use crate::routing::{Router, Window};
-use crate::stats::ReceptionStats;
-use crate::utils::should_log;
+use crate::run::filter_spec::{check_limit, object_filter};
+use crate::run::routing::{Router, Window};
+use crate::run::stats::ReceptionStats;
+use crate::run::utils::should_log;
 use anyhow::Result;
 use moqtail::model::common::location::Location;
 use moqtail::model::common::tuple::{Tuple, TupleField};
@@ -38,7 +38,7 @@ use moqtail::transport::data_stream_handler::{HeaderInfo, RecvDataStream};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
-use tracing::{debug, error, info};
+use tracing::{Instrument, debug, error, info};
 
 /// The Location Filter a `--filter` choice asks for, given the `--filter-*` and
 /// `--end-group-delta` values.
@@ -206,8 +206,8 @@ pub struct SubscribeConfig {
   pub update_filters_after: u64,
   pub update_range_filters: Vec<MessageParameter>,
   pub ignore_filter_limit: bool,
-  /// Counts what arrives for a load test; `None` outside one.
-  pub perf: Option<Arc<crate::perf::PerfRecorder>>,
+  /// Counts what arrives for a perf run; `None` outside one.
+  pub perf: Option<crate::perf::Recorder>,
 }
 
 pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
@@ -284,10 +284,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
   }
   let primary_label = format!("req=0({})", config.track_name);
   if updates.is_empty() {
-    subscriptions.push(tokio::spawn(watch_until_done(
-      primary_stream,
-      primary_label,
-    )));
+    subscriptions.push(tokio::spawn(
+      watch_until_done(primary_stream, primary_label).in_current_span(),
+    ));
   } else {
     {
       let mut router = router.lock().unwrap();
@@ -330,39 +329,42 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
       filter_parameters(&config)
     };
     let router = router.clone();
-    subscriptions.push(tokio::spawn(async move {
-      tokio::time::sleep(tokio::time::Duration::from_secs(delay)).await;
-      info!("Switching to {} ({:?})", switch_track, mode);
-      match subscribe_track(
-        &connection,
-        &namespace,
-        &switch_track,
-        2,
-        priority,
-        group_order,
-        true,
-        filters.clone(),
-        Some(MessageParameter::new_switch_from(0, mode, publish_done)),
-      )
-      .await
-      {
-        Ok((alias, largest, stream)) => {
-          info!("Switched to {} (track_alias={})", switch_track, alias);
-          {
-            let mut router = router.lock().unwrap();
-            router.add(
-              2,
-              format!("req=2({switch_track})"),
-              alias,
-              Window::from_parameters(&filters, largest.as_ref()),
-            );
-            router.set_filter(2, object_filter(&filters));
+    subscriptions.push(tokio::spawn(
+      async move {
+        tokio::time::sleep(tokio::time::Duration::from_secs(delay)).await;
+        info!("Switching to {} ({:?})", switch_track, mode);
+        match subscribe_track(
+          &connection,
+          &namespace,
+          &switch_track,
+          2,
+          priority,
+          group_order,
+          true,
+          filters.clone(),
+          Some(MessageParameter::new_switch_from(0, mode, publish_done)),
+        )
+        .await
+        {
+          Ok((alias, largest, stream)) => {
+            info!("Switched to {} (track_alias={})", switch_track, alias);
+            {
+              let mut router = router.lock().unwrap();
+              router.add(
+                2,
+                format!("req=2({switch_track})"),
+                alias,
+                Window::from_parameters(&filters, largest.as_ref()),
+              );
+              router.set_filter(2, object_filter(&filters));
+            }
+            watch_until_done(stream, format!("req=2({switch_track})")).await;
           }
-          watch_until_done(stream, format!("req=2({switch_track})")).await;
+          Err(e) => error!("Switch failed: {:?}", e),
         }
-        Err(e) => error!("Switch failed: {:?}", e),
       }
-    }));
+      .in_current_span(),
+    ));
   }
 
   if let Some((ref extra_name, extra_priority)) = config.extra_track {
@@ -382,10 +384,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
       None,
     )
     .await?;
-    subscriptions.push(tokio::spawn(watch_until_done(
-      extra_stream,
-      format!("req=4({extra_name})"),
-    )));
+    subscriptions.push(tokio::spawn(
+      watch_until_done(extra_stream, format!("req=4({extra_name})")).in_current_span(),
+    ));
     router.lock().unwrap().add(
       4,
       format!("req=4({extra_name})"),
@@ -480,7 +481,7 @@ async fn receive_datagrams(
   router: Arc<Mutex<Router>>,
   duration: u64,
   all_done: impl std::future::Future<Output = ()>,
-  perf: Option<Arc<crate::perf::PerfRecorder>>,
+  perf: Option<crate::perf::Recorder>,
 ) -> Result<()> {
   info!("Listening for datagrams...");
 
@@ -577,7 +578,8 @@ async fn receive_datagrams(
 
     stats.report();
     stats
-  });
+  }
+  .in_current_span());
 
   close_when_done(connection, duration, all_done).await;
 
@@ -592,7 +594,7 @@ async fn receive_streams(
   router: Arc<Mutex<Router>>,
   duration: u64,
   all_done: impl std::future::Future<Output = ()>,
-  perf: Option<Arc<crate::perf::PerfRecorder>>,
+  perf: Option<crate::perf::Recorder>,
 ) -> Result<()> {
   info!("Listening for incoming streams...");
 
@@ -702,7 +704,8 @@ async fn receive_streams(
 
     stats.report();
     stats
-  });
+  }
+  .in_current_span());
 
   close_when_done(connection, duration, all_done).await;
 
@@ -730,27 +733,30 @@ fn send_updates(
   router: Arc<Mutex<Router>>,
 ) -> tokio::task::JoinHandle<()> {
   updates.sort_by_key(|u| u.after);
-  tokio::spawn(async move {
-    let started = tokio::time::Instant::now();
-    for update in updates {
-      tokio::time::sleep_until(started + tokio::time::Duration::from_secs(update.after)).await;
-      info!("Sending REQUEST_UPDATE: {:?}", update.parameters);
-      apply_message_parameter_update(&mut parameters, update.parameters.clone());
-      let message = RequestUpdate::new(update.request_id, update.parameters);
-      if let Err(e) = stream
-        .send(&ControlMessage::RequestUpdate(Box::new(message)))
-        .await
-      {
-        error!("Failed to send REQUEST_UPDATE: {:?}", e);
-        continue;
+  tokio::spawn(
+    async move {
+      let started = tokio::time::Instant::now();
+      for update in updates {
+        tokio::time::sleep_until(started + tokio::time::Duration::from_secs(update.after)).await;
+        info!("Sending REQUEST_UPDATE: {:?}", update.parameters);
+        apply_message_parameter_update(&mut parameters, update.parameters.clone());
+        let message = RequestUpdate::new(update.request_id, update.parameters);
+        if let Err(e) = stream
+          .send(&ControlMessage::RequestUpdate(Box::new(message)))
+          .await
+        {
+          error!("Failed to send REQUEST_UPDATE: {:?}", e);
+          continue;
+        }
+        router
+          .lock()
+          .unwrap()
+          .update_filter(0, object_filter(&parameters));
       }
-      router
-        .lock()
-        .unwrap()
-        .update_filter(0, object_filter(&parameters));
+      watch_until_done(stream, label).await;
     }
-    watch_until_done(stream, label).await;
-  })
+    .in_current_span(),
+  )
 }
 
 /// Counts an object into the subscription that took it: on its own when a fill
@@ -787,7 +793,7 @@ fn route_object(
   fill_request: Option<u64>,
   track_alias: u64,
   location: &Location,
-) -> (crate::routing::Route, Vec<String>) {
+) -> (crate::run::routing::Route, Vec<String>) {
   let mut router = router.lock().unwrap();
   let route = match fill_request {
     Some(request_id) => router.route_fill(request_id, location),

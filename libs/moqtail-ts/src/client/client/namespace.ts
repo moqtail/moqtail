@@ -29,8 +29,10 @@ import { errorMessage } from '@/util/error'
 import {
   closeNamespaceRequestStream,
   closeRequestStream,
+  failRequest,
   openRequestStream,
   pumpRequestStream,
+  unanswered,
 } from './request_streams'
 import { closeSession } from './session'
 import type { Session } from './session'
@@ -49,11 +51,12 @@ export async function subscribeNamespace(
   const { client } = session
 
   session.ensureActive()
+  const requestId = session.nextRequestId()
 
   try {
     const msg: SubscribeNamespace = {
       kind: 'subscribeNamespace',
-      requestId: session.nextRequestId(),
+      requestId,
       trackNamespacePrefix: prefix,
       parameters,
     }
@@ -64,7 +67,7 @@ export async function subscribeNamespace(
     const requestStream = await RequestStream.open(client.webTransport, msg, client)
     session.requestStreams.set(msg.requestId, requestStream)
 
-    const response = await firstResponse(requestStream, 'MOQtailClient.subscribeNamespace')
+    const response = await firstResponse(requestStream, requestId, 'MOQtailClient.subscribeNamespace')
     if (!isRequestError(response)) {
       client.subscribedNamespaces.add(prefix)
       session.namespaceRequestIds.set(prefix.toUtf8Path(), msg.requestId)
@@ -82,8 +85,7 @@ export async function subscribeNamespace(
 
     return { response, cancel }
   } catch (error) {
-    await closeSession(session, new InternalError('MOQtailClient.subscribeNamespace', errorMessage(error)))
-    throw error
+    return failRequest(session, requestId, 'MOQtailClient.subscribeNamespace', error)
   }
 }
 
@@ -97,17 +99,19 @@ export async function subscribeTracks(
   session.ensureActive()
   assertWithinFilterRangeLimit(parameters, client.peerMaxFilterRanges, 'MOQtailClient.subscribeTracks')
 
+  const requestId = session.nextRequestId()
+
   try {
     const msg: SubscribeTracks = {
       kind: 'subscribeTracks',
-      requestId: session.nextRequestId(),
+      requestId,
       trackNamespacePrefix: prefix,
       parameters,
     }
     const requestStream = await RequestStream.open(client.webTransport, msg, client)
     session.requestStreams.set(msg.requestId, requestStream)
 
-    const response = await firstResponse(requestStream, 'MOQtailClient.subscribeTracks')
+    const response = await firstResponse(requestStream, requestId, 'MOQtailClient.subscribeTracks')
     if (!isRequestError(response)) {
       client.subscribedTracks.add(prefix)
 
@@ -123,8 +127,7 @@ export async function subscribeTracks(
 
     return { response, cancel }
   } catch (error) {
-    await closeSession(session, new InternalError('MOQtailClient.subscribeTracks', errorMessage(error)))
-    throw error
+    return failRequest(session, requestId, 'MOQtailClient.subscribeTracks', error)
   }
 }
 
@@ -152,11 +155,12 @@ export async function trackStatus(
   const { client } = session
 
   session.ensureActive()
+  const requestId = session.nextRequestId()
 
   try {
     const msg: TrackStatus = {
       kind: 'trackStatus',
-      requestId: session.nextRequestId(),
+      requestId,
       trackAlias,
       fullTrackName,
       subscriberPriority: 128,
@@ -176,15 +180,21 @@ export async function trackStatus(
 
     return response
   } catch (error) {
-    await closeSession(session, new InternalError('MOQtailClient.trackStatus', errorMessage(error)))
-    throw error
+    return failRequest(session, requestId, 'MOQtailClient.trackStatus', error)
   }
 }
 
 /** The REQUEST_OK or REQUEST_ERROR that opens the response side of a prefix subscription. */
-async function firstResponse(requestStream: RequestStream, context: string): Promise<RequestOk | RequestError> {
-  const response = await requestStream.next()
-  if (!response) throw new InternalError(context, 'Stream closed before response')
+async function firstResponse(
+  requestStream: RequestStream,
+  requestId: bigint,
+  context: string,
+): Promise<RequestOk | RequestError> {
+  const response = await requestStream.next().catch((error: unknown) => {
+    throw unanswered(requestId, error)
+  })
+  if (!response) throw unanswered(requestId, undefined)
+  // A wrong first message is a session error (moqt-22 §3.6)
   if (response.kind !== 'requestOk' && response.kind !== 'requestError') {
     throw new ProtocolViolationError(context, 'Unexpected response message type')
   }
@@ -219,6 +229,10 @@ if (import.meta.vitest) {
   const { RequestErrorCode } = await import('@/model/constants')
   const { requestError, requestOk } = await import('@/model/messages')
   const { ObjectDeliveryTimeoutProperty } = await import('@/model/property/track_property')
+  const { FullTrackName } = await import('@/model/data/full_track_name')
+  const { RequestClosedError } = await import('@/model/error/error')
+  const { StreamResetCode } = await import('@/model/error/stream_reset')
+  const { streamResetReason } = await import('@/client/util/stream_reset')
   type PublishSkipped = import('@/model/messages').PublishSkipped
 
   describe('MOQtailClient namespaces', () => {
@@ -307,6 +321,44 @@ if (import.meta.vitest) {
       expect(response).toMatchObject({ kind: 'requestError' })
       expect((response as RequestError).errorCode).toBe(RequestErrorCode.PrefixOverlap)
       expect(client.subscribedTracks.size).toBe(1)
+
+      await client.disconnect()
+    })
+
+    it('fails only the request when the peer resets SUBSCRIBE_TRACKS before answering', async () => {
+      const { client, transport } = await connected()
+      const ended = vi.fn()
+      client.on('sessionterminated', ended)
+
+      const subscribing = client.subscribeTracks(Tuple.fromUtf8Path('room'))
+      const stream = await openedStream(transport, 0)
+      stream.fail(streamResetReason(StreamResetCode.InternalError))
+
+      await expect(subscribing).rejects.toMatchObject({
+        name: 'RequestClosedError',
+        resetCode: StreamResetCode.InternalError,
+      })
+      expect(ended).not.toHaveBeenCalled()
+
+      const retry = client.subscribeTracks(Tuple.fromUtf8Path('room'))
+      ;(await openedStream(transport, 1)).respond(requestOk())
+      expect((await retry).response).toMatchObject({ kind: 'requestOk' })
+
+      await client.disconnect()
+    })
+
+    it('fails only the request when the peer closes TRACK_STATUS before answering', async () => {
+      const { client, transport } = await connected()
+      const ended = vi.fn()
+      client.on('sessionterminated', ended)
+
+      const status = client.trackStatus(FullTrackName.tryNew('room', 'video'), 1n)
+      const stream = await openedStream(transport, 0)
+      stream.finish()
+
+      await expect(status).rejects.toBeInstanceOf(RequestClosedError)
+      expect(ended).not.toHaveBeenCalled()
+      expect(client.requests.size).toBe(0)
 
       await client.disconnect()
     })

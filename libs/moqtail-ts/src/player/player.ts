@@ -21,7 +21,6 @@
 
 import type { MOQtailClient } from '@/client/client'
 import type { MOQtailClientOptions, ObjectOrdering } from '@/client/types'
-import type { SetupOptions } from '@/model/parameters'
 import { DEFAULT_CATALOG_TIMEOUT_MS } from '@/player/constants'
 import type { SinkElement, SourceElement } from '@/player/element/base'
 import { Chain } from '@/player/element/chain'
@@ -72,13 +71,15 @@ import { canTransition, type PlayerState } from './state'
 
 /** @public */
 export interface MOQtailPlayerOptions {
-  /** Shared by every player on the client, compared for `UNSUPPORTED_ORIGIN`. */
-  client?: {
-    setupOptions?: SetupOptions
-    transportOptions?: MOQtailClientOptions['transportOptions']
-    /** Default 5. */
-    reconnectAttempts?: number
-  }
+  /**
+   * Options for the client every player on the page shares, compared for `UNSUPPORTED_ORIGIN`.
+   * Or a client you opened, connected to the source's relay and past `init()`: the player uses it
+   * as it is, without plugin setup parameters, and never disconnects or reconnects it. When its
+   * session ends, the player fails with `SESSION_LOST`.
+   */
+  client?: MOQtailClient | Omit<MOQtailClientOptions, 'url'>
+  /** How many times the shared client reconnects, and a source retries a failed rendition. Default 5. */
+  reconnectAttempts?: number
   /** Entries made with `definePlugin`. Their setup parameters are shared; their features apply to this player. */
   plugins?: Plugin[]
   preferredLanguage?: string
@@ -160,6 +161,8 @@ interface SelectedSource {
 /** @public */
 export class MOQtailPlayer extends Emitter<PlayerEvents> {
   readonly options: Readonly<MOQtailPlayerOptions>
+  /** `options.client` when it is a client, used in place of the shared one. */
+  readonly #passedClient: MOQtailClient | undefined
   readonly #clientOptions: ClientOptions
   readonly #clientKey: string
   /** `registerElement` definitions. */
@@ -193,6 +196,10 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
       else this.#fail(error)
     },
   }
+  /** A passed client is never reconnected: its lost session fails the player. */
+  readonly #lost = () => {
+    this.#member.fail(new PlayerError('SESSION_LOST', 'The client passed in options.client lost its session'))
+  }
   #state: PlayerState = 'idle'
   /** The active plugins' features, from the first SERVER_SETUP. Kept across reconnects. */
   #features: Features = resolveFeatures([])
@@ -216,20 +223,29 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
 
   /**
    * Runs each plugin's `init` and `setup`.
-   * @throws PlayerError `UNSUPPORTED_ORIGIN` when two plugins set a setup parameter differently.
+   * @throws PlayerError `UNSUPPORTED_ORIGIN` when two plugins set a setup parameter differently, unless a client is passed.
    * @throws TypeError for a plugin listed twice, or a config its `init` rejects.
    */
   constructor(options: MOQtailPlayerOptions = {}) {
     super()
     this.options = options
     this.#plugins = initPlugins(options.plugins ?? [])
-    const setupOptions = mergeSetupOptions(options.client?.setupOptions, this.#plugins)
-    this.#clientOptions = { ...options.client, ...(setupOptions && { setupOptions }) }
-    this.#clientKey = clientKey(this.#clientOptions)
+    if (isClient(options.client)) {
+      if (!options.client.serverSetup) {
+        throw new TypeError('options.client must be a client whose init() has finished')
+      }
+
+      this.#passedClient = options.client
+      this.#clientOptions = {}
+    } else {
+      const setupOptions = mergeSetupOptions(options.client?.setupOptions, this.#plugins)
+      this.#clientOptions = { ...options.client, ...(setupOptions && { setupOptions }) }
+    }
+    this.#clientKey = clientKey(this.#clientOptions, options.reconnectAttempts)
 
     this.#chain = new Chain({
       player: this,
-      client: currentClient,
+      client: () => this.#passedClient ?? currentClient(),
       definitions: () => this.#sourceDefinitions(),
       switchSources: () => this.#features.switchSources,
       transformDefinitions: () => this.#transformDefinitions(),
@@ -271,7 +287,7 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
     return this.#chain.sinks.find((s) => hasInterface(s, MEDIA_SINK))
   }
 
-  /** The shared client while this player holds it; a reconnect replaces it (see the `client` event). */
+  /** The client passed in `options.client`, else the shared one while this player holds it; a reconnect replaces it (see the `client` event). */
   get client(): MOQtailClient | undefined {
     return this.#client
   }
@@ -323,7 +339,7 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
       throw new PlayerError('UNSUPPORTED_ORIGIN', `This player already uses ${this.#origin}`)
     }
 
-    check(source.url, this.#clientKey)
+    if (!this.#passedClient) check(source.url, this.#clientKey)
     this.#declaredSources.push({ source, options })
     this.#origin = source.url
     return this
@@ -435,13 +451,14 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
       this.#worker = worker
 
       const [client, started] = await Promise.all([
-        acquire(this.#member, origin, this.#clientOptions),
+        this.#passedClient ?? acquire(this.#member, origin, this.#clientOptions, this.options.reconnectAttempts),
         worker?.start(this.#abort.signal),
       ])
       if (!started) this.#worker = undefined
       this.#abort.signal.throwIfAborted()
 
       this.#useClient(client)
+      this.#passedClient?.on('sessionterminated', this.#lost)
       this.#features = resolveFeatures(activePlugins(this.#plugins, client.serverSetup))
 
       const results = await Promise.allSettled(this.#declaredSources.map((d) => this.#select(d, client, prerolls)))
@@ -522,7 +539,8 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
     this.#control()
 
     const teardown = this.#chain.destroy()
-    const released = release(this.#member, teardown)
+    this.#passedClient?.off('sessionterminated', this.#lost)
+    const released = this.#passedClient ? undefined : release(this.#member, teardown)
 
     try {
       await teardown
@@ -665,6 +683,11 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
   }
 }
 
+/** Duck-typed: the ESM and CJS builds each have their own `MOQtailClient` class. */
+function isClient(client: MOQtailPlayerOptions['client']): client is MOQtailClient {
+  return typeof (client as Partial<MOQtailClient> | undefined)?.subscribe === 'function'
+}
+
 /** A rendition picked manually: one of several selected, as `SstsSource` pins one. */
 function isPinned(source: MediaSourceElement): boolean {
   const renditions = source.getRenditions()
@@ -673,7 +696,7 @@ function isPinned(source: MediaSourceElement): boolean {
 
 if (import.meta.vitest) {
   const { describe, test, expect, beforeEach, afterEach, vi } = import.meta.vitest
-  const { fakeClients, mediaObject, testObject } = await import('@/player/testing/client')
+  const { FakeClient, fakeClients, mediaObject, testObject } = await import('@/player/testing/client')
   type FakeClient = import('@/player/testing/client').FakeClient
   const { UnknownTrackProperty } = await import('@/model/property/track_property')
   const { VideoConfig } = await import('@/model/property/video_config')
@@ -825,7 +848,7 @@ if (import.meta.vitest) {
 
       fakes.restore()
       fakes = fakeClients((i) => (i === 0 ? Promise.resolve() : Promise.reject(new Error('gone'))))
-      const ended = make({ client: { reconnectAttempts: 1 } })
+      const ended = make({ reconnectAttempts: 1 })
       await ended.init()
       ;(ended.mediaSink as Sink).dispatch('ended')
       fakes.clients[0]!.drop()
@@ -841,7 +864,7 @@ if (import.meta.vitest) {
       fakes = fakeClients((i) => (i === 0 ? Promise.resolve() : Promise.reject(new Error('gone'))))
       const late = Promise.withResolvers<void>()
       const slow = testSource({ script: (s) => void (s.addPad(), late.promise.then(() => s.emit('nomorepads'))) })
-      const player = new MOQtailPlayer({ client: { reconnectAttempts: 1 } }).registerElement(slow).source(URL)
+      const player = new MOQtailPlayer({ reconnectAttempts: 1 }).registerElement(slow).source(URL)
 
       const init = player.sink(fakeMediaSink).init()
       await flush()
@@ -949,7 +972,7 @@ if (import.meta.vitest) {
 
     test('two players share one client and its reconnects; a different setup is UNSUPPORTED_ORIGIN', async () => {
       const [a, b] = [make(), make()]
-      const other = make({ client: { reconnectAttempts: 2 } }) // checked on connect, nothing is live yet
+      const other = make({ reconnectAttempts: 2 }) // checked on connect, nothing is live yet
       await Promise.all([a.init(), b.init()])
 
       await expect(other.init()).rejects.toMatchObject({ code: 'UNSUPPORTED_ORIGIN' })
@@ -983,6 +1006,36 @@ if (import.meta.vitest) {
       await other.destroy()
     })
 
+    test('a client passed in options.client is used as it is, never disconnected, and its lost session fails the player', async () => {
+      const passed = new FakeClient()
+      const client = passed as unknown as MOQtailClient
+      const shared = make()
+      await shared.init()
+
+      const player = make({ client })
+      await player.init()
+      expect([player.client, fakes.clients.length]).toEqual([client, 1]) // the shared client is left alone
+
+      await player.destroy()
+      expect(passed.disconnected).toBe(false)
+      passed.drop()
+      expect(player.state).toBe('destroyed')
+
+      const dropping = new FakeClient()
+      const lost = make({ client: dropping as unknown as MOQtailClient })
+      const errors: string[] = []
+      lost.on('error', (error) => errors.push(error.code))
+      await lost.init()
+      dropping.drop()
+      expect([lost.state, errors]).toEqual(['error', ['SESSION_LOST']])
+      await lost.destroy()
+
+      const unready = new FakeClient()
+      ;(unready as { serverSetup?: unknown }).serverSetup = undefined
+      expect(() => new MOQtailPlayer({ client: unready as unknown as MOQtailClient })).toThrow(TypeError)
+      await shared.destroy()
+    })
+
     test("plugins: conflicting setup throws, setup joins the key, and only active plugins' elements are picked, top-level ones too", async () => {
       const offering = (name: string, algorithm: number, features: () => Feature[] = () => []) =>
         definePlugin({
@@ -998,6 +1051,9 @@ if (import.meta.vitest) {
       expect(() => new MOQtailPlayer({ plugins: [offering('one', 1), offering('two', 2)] })).toThrow(
         code('UNSUPPORTED_ORIGIN'),
       )
+      // A passed client is used as it is, so its plugins' setup parameters are never compared
+      const client = new FakeClient() as unknown as MOQtailClient
+      expect(() => new MOQtailPlayer({ client, plugins: [offering('one', 1), offering('two', 2)] })).not.toThrow()
 
       // Loads what the probe picks for a video track, as the catalog does
       const loadsVideo = (name: string, priority = 100) =>

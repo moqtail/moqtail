@@ -26,7 +26,7 @@ import type {
 } from '@/client/types'
 import { GroupOrder, SwitchMode } from '@/model/constants'
 import type { MoqtObject } from '@/model/data/object'
-import { InternalError, ProtocolViolationError } from '@/model/error/error'
+import { InternalError, ProtocolViolationError, RequestClosedError } from '@/model/error/error'
 import { StreamResetCode } from '@/model/error/stream_reset'
 import { isRequestError } from '@/model/messages'
 import type { RequestError, RequestUpdate, Subscribe } from '@/model/messages'
@@ -35,7 +35,13 @@ import type { LocationFilter, MessageParameters } from '@/model/parameters'
 import { errorMessage } from '@/util/error'
 import { logger } from '@/util/logger'
 import { claimTrackAlias, releaseTrackAlias } from './aliases'
-import { closeRequestStream, openRequestStream, requestStreamFor, resetRequestStream } from './request_streams'
+import {
+  closeRequestStream,
+  failRequest,
+  openRequestStream,
+  requestStreamFor,
+  resetRequestStream,
+} from './request_streams'
 import { closeSession } from './session'
 import type { Session } from './session'
 
@@ -53,12 +59,13 @@ export async function subscribe(session: Session, args: SubscribeOptions): Promi
   session.ensureActive()
   // Checked before the try: a request the caller got wrong is not a broken session.
   assertWithinFilterRangeLimit(args.parameters ?? {}, client.peerMaxFilterRanges, 'MOQtailClient.subscribe')
+  const requestId = session.nextRequestId()
 
   try {
     const { fullTrackName, groupOrder } = args
     const msg: Subscribe = {
       kind: 'subscribe',
-      requestId: session.nextRequestId(),
+      requestId,
       fullTrackName,
       parameters: requestParameters(args),
     }
@@ -92,11 +99,11 @@ export async function subscribe(session: Session, args: SubscribeOptions): Promi
 
     return { requestId: msg.requestId, subscribeOk: response, stream: request.stream, done: subscription.done }
   } catch (error) {
-    const reason = errorMessage(error)
-    if (!session.closing(error)) logger.error('MOQtailClient', `subscribe: unexpected error — ${reason}`)
+    if (!(error instanceof RequestClosedError) && !session.closing(error)) {
+      logger.error('MOQtailClient', `subscribe: unexpected error — ${errorMessage(error)}`)
+    }
 
-    await closeSession(session, new InternalError('MOQtailClient.subscribe', reason))
-    throw error
+    return failRequest(session, requestId, 'MOQtailClient.subscribe', error)
   }
 }
 

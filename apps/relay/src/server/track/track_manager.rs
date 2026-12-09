@@ -32,7 +32,7 @@ use tokio::sync::Notify;
 use tokio::sync::RwLock;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
-use tracing::{info, trace, warn};
+use tracing::{info, warn};
 
 pub type NamespacePrefix = Tuple;
 
@@ -726,30 +726,26 @@ impl TrackManager {
       .map(|publish| publish.request_id)
   }
 
+  /// Tracks under `prefix` that a publisher still publishes, each with its first PUBLISH. A
+  /// cache-only track, left behind by a publisher that ended, is not one.
   pub async fn get_tracks_and_publishes_by_namespace_prefix(
     &self,
     prefix: &Tuple,
-  ) -> Vec<(FullTrackName, Arc<Track>, Option<Publish>)> {
+  ) -> Vec<(FullTrackName, Arc<Track>, Publish)> {
     let tracks = self.tracks.read().await;
     let publishes = self.publishes.read().await;
     let mut matches = Vec::new();
 
     for (full_track_name, track_arc) in tracks.iter() {
-      let is_match = full_track_name.namespace.fields.starts_with(&prefix.fields);
-      trace!(
-        "checking track: {} against prefix.fields: {:?} is_match: {}",
-        full_track_name, prefix.fields, is_match
-      );
+      if !full_track_name.namespace.fields.starts_with(&prefix.fields) {
+        continue;
+      }
 
-      if is_match && let Some(pub_msg_map) = publishes.get(full_track_name) {
-        // return the first publish message
-        matches.push((
-          full_track_name.clone(),
-          track_arc.clone(),
-          pub_msg_map.values().next().cloned(),
-        ));
-      } else if is_match {
-        warn!("No publish for track {}", full_track_name);
+      let publish = publishes
+        .get(full_track_name)
+        .and_then(|by_connection| by_connection.values().next());
+      if let Some(publish) = publish {
+        matches.push((full_track_name.clone(), track_arc.clone(), publish.clone()));
       }
     }
     matches
@@ -1330,6 +1326,41 @@ mod tests {
     drop(held);
     assert_eq!(manager.sweep_empty_cache_only_tracks().await, 1);
     assert!(manager.get_track(&name("held")).await.is_none());
+  }
+
+  #[tokio::test]
+  async fn a_track_whose_publisher_left_is_not_listed_under_its_prefix() {
+    let manager = TrackManager::new();
+    let name = track_name();
+    let (track, _) = publish(&manager, 1, 10, &name).await;
+    track.add_publisher(1, 10).await;
+    let publish_msg = Publish::new(
+      0,
+      name.namespace.clone(),
+      name.name.clone(),
+      10,
+      vec![],
+      vec![],
+    );
+    manager
+      .add_publish_message(name.clone(), 1, publish_msg)
+      .await;
+
+    let listed = manager
+      .get_tracks_and_publishes_by_namespace_prefix(&t("meet"))
+      .await;
+    assert_eq!(listed.len(), 1);
+
+    // As on session close, minus retire_track, which keeps a track whose cache holds objects
+    manager
+      .remove_publisher(1, std::slice::from_ref(&name))
+      .await;
+
+    assert!(manager.get_track(&name).await.is_some());
+    let listed = manager
+      .get_tracks_and_publishes_by_namespace_prefix(&t("meet"))
+      .await;
+    assert!(listed.is_empty());
   }
 
   #[tokio::test]

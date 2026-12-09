@@ -256,8 +256,8 @@ pub struct Monitor<'a> {
   pub log_path: String,
   pub controls: Controls,
   pub sample: Sample,
-  /// Received kbps of each sample, oldest first.
-  pub history: Vec<u64>,
+  /// One point per sample, oldest first.
+  pub history: Vec<Point>,
   shared: &'static Shared,
   children: Vec<Pid>,
   dead: Vec<bool>,
@@ -265,6 +265,16 @@ pub struct Monitor<'a> {
   previous: Totals,
   sampled: Instant,
   started: Instant,
+}
+
+/// What the UI plots of one sample.
+pub struct Point {
+  /// Since the run started.
+  pub seconds: f64,
+  pub active: f64,
+  pub target: f64,
+  pub received_mbps: f64,
+  pub expected_mbps: f64,
 }
 
 /// One second of the run.
@@ -352,16 +362,23 @@ impl<'a> Monitor<'a> {
     let latency = latency_between(&self.previous, &totals);
     let publishers = Totals::of(&self.shared.publishers);
     let received_mbps = (totals.bytes - self.previous.bytes) as f64 * 8.0 / seconds / 1e6;
+    let expected_mbps = (self.controls.bitrate * totals.active) as f64 / 1e3;
+    self.history.push(Point {
+      seconds: self.started.elapsed().as_secs_f64(),
+      active: totals.active as f64,
+      target: self.controls.subscribers as f64,
+      received_mbps,
+      expected_mbps,
+    });
     self.sample = Sample {
       publisher_issues: publishers.errored + publishers.unattributed,
       objects_per_s: (totals.objects - self.previous.objects) as f64 / seconds,
       received_mbps,
-      expected_mbps: (self.controls.bitrate * totals.active) as f64 / 1e3,
+      expected_mbps,
       gaps_per_s: (totals.gaps - self.previous.gaps) as f64 / seconds,
       latency_ms: [0.50, 0.95, 0.99].map(|q| percentile(&latency, q).map(|us| us as f64 / 1e3)),
       totals: totals.clone(),
     };
-    self.history.push((received_mbps * 1e3) as u64);
     self.previous = totals;
     self.sampled = Instant::now();
   }

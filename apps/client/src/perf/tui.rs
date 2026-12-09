@@ -12,21 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::perf::{Controls, Monitor, SAMPLE, millis, percent};
+use crate::perf::{Controls, Monitor, Point, SAMPLE, millis, percent};
 use anyhow::Result;
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::symbols::Marker;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Paragraph, Row, Sparkline, Table};
+use ratatui::widgets::{
+  Axis, Block, Chart, Dataset, GraphType, LegendPosition, Paragraph, Row, Table,
+};
 use std::time::{Duration, Instant};
 
 const SUBSCRIBER_STEP: u64 = 10;
 const SUBSCRIBER_PAGE: u64 = 100;
 const RAMP_STEP: u64 = 10;
 const BITRATE_FACTOR: f64 = 1.25;
+/// Samples the charts show: five minutes.
+const WINDOW: usize = 300;
 
 /// Shows the run and takes keys until `q` or `--duration`.
 pub fn run(monitor: &mut Monitor<'_>) -> Result<()> {
@@ -110,11 +115,11 @@ fn adjust(controls: Controls, key: KeyCode) -> Option<Controls> {
 }
 
 fn draw(frame: &mut Frame, monitor: &Monitor<'_>) {
-  let [header, controls, stats, chart, help] = Layout::vertical([
+  let [header, controls, stats, charts, help] = Layout::vertical([
     Constraint::Length(3),
     Constraint::Length(3),
-    Constraint::Min(14),
-    Constraint::Length(8),
+    Constraint::Length(13),
+    Constraint::Min(10),
     Constraint::Length(1),
   ])
   .areas(frame.area());
@@ -156,13 +161,66 @@ fn draw(frame: &mut Frame, monitor: &Monitor<'_>) {
     .block(Block::bordered().title(" Last second "));
   frame.render_widget(table, stats);
 
-  let width = chart.width.saturating_sub(2) as usize;
-  let recent = &monitor.history[monitor.history.len().saturating_sub(width)..];
-  let block = Block::bordered().title(" Received Mbps ");
-  frame.render_widget(Sparkline::default().block(block).data(recent), chart);
+  let recent = &monitor.history[monitor.history.len().saturating_sub(WINDOW)..];
+  let series = |value: fn(&Point) -> f64| -> Vec<(f64, f64)> {
+    recent
+      .iter()
+      .map(|point| (point.seconds, value(point)))
+      .collect()
+  };
+  let active = series(|point| point.active);
+  let target = series(|point| point.target);
+  let received = series(|point| point.received_mbps);
+  let expected = series(|point| point.expected_mbps);
+  let [left, right] = Layout::horizontal([Constraint::Fill(1); 2]).areas(charts);
+  let subscribers = line_chart(" Subscribers ", ("active", &active), ("target", &target));
+  frame.render_widget(subscribers, left);
+  let throughput = line_chart(" Mbps ", ("received", &received), ("expected", &expected));
+  frame.render_widget(throughput, right);
 
   let keys = "↑↓ subscribers ±10   PgUp/PgDn ±100   ←→ ramp ±10   [ ] bitrate ÷×1.25   q quit";
   frame.render_widget(Line::from(keys).style(Style::new().dim()), help);
+}
+
+/// A chart of a measured line against the line it should follow.
+fn line_chart<'a>(
+  title: &'a str,
+  measured: (&'a str, &'a [(f64, f64)]),
+  wanted: (&'a str, &'a [(f64, f64)]),
+) -> Chart<'a> {
+  let line = |(name, data): (&'a str, &'a [(f64, f64)]), color| {
+    Dataset::default()
+      .name(name)
+      .marker(Marker::Braille)
+      .graph_type(GraphType::Line)
+      .style(Style::new().fg(color))
+      .data(data)
+  };
+  let start = measured.1.first().map_or(0.0, |point| point.0);
+  let end = measured
+    .1
+    .last()
+    .map_or(0.0, |point| point.0)
+    .max(start + 1.0);
+  // Headroom keeps a flat line off the top border.
+  let top = measured
+    .1
+    .iter()
+    .chain(wanted.1)
+    .map(|point| point.1)
+    .fold(1.0, f64::max)
+    * 1.1;
+  let x_labels = [start, end].map(|seconds| format!("{seconds:.0}s"));
+  let y_labels = [0.0, top / 2.0, top].map(|value| format!("{value:.0}"));
+  Chart::new(vec![
+    line(wanted, Color::DarkGray),
+    line(measured, Color::Cyan),
+  ])
+  .block(Block::bordered().title(title))
+  .x_axis(Axis::default().bounds([start, end]).labels(x_labels))
+  .y_axis(Axis::default().bounds([0.0, top]).labels(y_labels))
+  // The lines start low and end high, so the top left stays clear.
+  .legend_position(Some(LegendPosition::TopLeft))
 }
 
 fn stat_rows(monitor: &Monitor<'_>) -> Vec<(&'static str, String)> {

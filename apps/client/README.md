@@ -115,7 +115,7 @@ The range is sent as an `absolute-range` Location Filter.
 | `--no-tui`             |       | `false`                 | Static run: no UI, progress on stderr every 5 s, summary at the end |
 | `--log-file`           |       | _(temp folder)_         | File every perf process logs to; `RUST_LOG` sets the level (`warn`) |
 
-In a terminal, perf shows a live view: subscribers, errors, received against expected throughput, gaps, and latency over the last second. Keys change the run while it goes:
+In a terminal, perf shows a live view: subscribers, errors, received against expected throughput, gaps, and latency over the last second, and plots active subscribers against the target and received Mbps against the expected rate over the last 5 minutes. Keys change the run while it goes:
 
 | Key             | Action                   |
 | --------------- | ------------------------ |

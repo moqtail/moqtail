@@ -15,7 +15,7 @@
  */
 
 import { definePlugin } from '@/player/plugin'
-import { LIVE_BUFFER_DEFAULTS, LiveBufferController, type LiveBufferConfig } from './live'
+import { checkTargetLatency, LIVE_BUFFER_DEFAULTS, LiveBufferController, type LiveBufferConfig } from './live'
 
 export type { LiveBufferConfig } from './live'
 
@@ -40,7 +40,7 @@ export const liveBuffer = definePlugin({
     } = options
 
     if (!(catchupRate > 1 && catchupRate < 2)) throw new TypeError('catchupRate must be between 1 and 2')
-    if (!(targetLatency > 0 && targetLatency < Infinity)) throw new TypeError('targetLatency must be a positive number')
+    checkTargetLatency(targetLatency)
     if (!(tolerance >= 0 && tolerance < Infinity)) throw new TypeError('tolerance must be a non-negative number')
     if (!(stallThreshold >= 0 && stallThreshold < Infinity)) {
       throw new TypeError('stallThreshold must be a non-negative number')

@@ -51,7 +51,7 @@ build() {
 }
 
 run_client() {
-  $BIN $COMMON "$@"
+  $BIN run $COMMON "$@"
 }
 
 case "$SUBCMD" in
@@ -61,37 +61,37 @@ case "$SUBCMD" in
   publish-subgroup)
     build
     echo "Publishing via subgroup streams (default settings)"
-    run_client -c publish --delivery-mode subgroup
+    run_client publish --delivery-mode subgroup
     ;;
 
   publish-datagram)
     build
     echo "Publishing via datagrams"
-    run_client -c publish --delivery-mode datagram
+    run_client publish --delivery-mode datagram
     ;;
 
   publish-fast)
     build
     echo "Publishing fast: 10ms interval, 5 objects/group, 50 groups"
-    run_client -c publish --interval 10 --objects-per-group 5 --group-count 50
+    run_client publish --interval 10 --objects-per-group 5 --group-count 50
     ;;
 
   publish-large)
     build
     echo "Publishing with large payloads (65536 bytes)"
-    run_client -c publish --payload-size 65536 --group-count 20 --objects-per-group 5
+    run_client publish --payload-size 65536 --group-count 20 --objects-per-group 5
     ;;
 
   publish-long)
     build
     echo "Publishing long run: 1000 groups, 20 objects/group"
-    run_client -c publish --group-count 1000 --objects-per-group 20 --interval 100
+    run_client publish --group-count 1000 --objects-per-group 20 --interval 100
     ;;
 
   publish-namespace)
     build
     echo "Publishing namespace (auto-respond to subscribes)"
-    run_client -c publish-namespace
+    run_client publish-namespace
     ;;
 
   ## ── Subscribe ────────────────────────────────────────────
@@ -99,19 +99,19 @@ case "$SUBCMD" in
   subscribe-subgroup)
     build
     echo "Subscribing via subgroup streams"
-    run_client -c subscribe --delivery-mode subgroup
+    run_client subscribe --delivery-mode subgroup
     ;;
 
   subscribe-datagram)
     build
     echo "Subscribing via datagrams"
-    run_client -c subscribe --delivery-mode datagram
+    run_client subscribe --delivery-mode datagram
     ;;
 
   subscribe-timed)
     build
     echo "Subscribing for 30 seconds"
-    run_client -c subscribe --duration 30
+    run_client subscribe --duration 30
     ;;
 
   ## ── Fetch ────────────────────────────────────────────────
@@ -119,13 +119,13 @@ case "$SUBCMD" in
   fetch)
     build
     echo "Fetching groups 1-5, objects 0-3"
-    run_client -c fetch --start-group 1 --start-object 0 --end-group 5 --end-object 3
+    run_client fetch --start-group 1 --start-object 0 --end-group 5 --end-object 3
     ;;
 
   fetch-cancel)
     build
     echo "Fetching with cancel after 5 objects"
-    run_client -c fetch --start-group 1 --start-object 0 --end-group 10 --end-object 9 --cancel-after 5
+    run_client fetch --start-group 1 --start-object 0 --end-group 10 --end-object 9 --cancel-after 5
     ;;
 
   ## ── Combined pub+sub ─────────────────────────────────────
@@ -133,17 +133,17 @@ case "$SUBCMD" in
   pub-sub)
     build
     echo "Running publisher + subscriber (subgroup)"
-    run_client -c publish --delivery-mode subgroup &
+    run_client publish --delivery-mode subgroup &
     sleep 1
-    run_client -c subscribe --delivery-mode subgroup --duration 15
+    run_client subscribe --delivery-mode subgroup --duration 15
     ;;
 
   pub-sub-datagram)
     build
     echo "Running publisher + subscriber (datagram)"
-    run_client -c publish --delivery-mode datagram &
+    run_client publish --delivery-mode datagram &
     sleep 1
-    run_client -c subscribe --delivery-mode datagram --duration 15
+    run_client subscribe --delivery-mode datagram --duration 15
     ;;
 
   ## ── Help ─────────────────────────────────────────────────

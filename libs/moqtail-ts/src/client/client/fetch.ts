@@ -22,7 +22,7 @@ import { StreamResetCode } from '@/model/error/stream_reset'
 import { isRequestError } from '@/model/messages'
 import type { Fetch, RequestError } from '@/model/messages'
 import { errorMessage } from '@/util/error'
-import { openRequestStream, resetRequestStream } from './request_streams'
+import { failRequest, openRequestStream, resetRequestStream } from './request_streams'
 import { closeSession } from './session'
 import type { Session } from './session'
 import { createOrderer, requestParameters } from './subscribe'
@@ -32,6 +32,8 @@ export async function fetch(session: Session, args: FetchOptions): Promise<Reque
 
   session.ensureActive()
   assertWithinFilterRangeLimit(args.parameters ?? {}, client.peerMaxFilterRanges, 'MOQtailClient.fetch')
+
+  const requestId = session.nextRequestId()
 
   try {
     const { priority, groupOrder, fullTrackName, locationFilter, parameters } = args
@@ -44,7 +46,7 @@ export async function fetch(session: Session, args: FetchOptions): Promise<Reque
 
     const msg: Fetch = {
       kind: 'fetch',
-      requestId: session.nextRequestId(),
+      requestId,
       fullTrackName,
       parameters: requestParameters({ priority, groupOrder, locationFilter, parameters }),
     }
@@ -64,8 +66,7 @@ export async function fetch(session: Session, args: FetchOptions): Promise<Reque
 
     return { requestId: msg.requestId, fetchOk: response, stream: request.stream }
   } catch (error) {
-    await closeSession(session, new InternalError('MOQtailClient.fetch', errorMessage(error)))
-    throw error
+    return failRequest(session, requestId, 'MOQtailClient.fetch', error)
   }
 }
 

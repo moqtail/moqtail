@@ -53,7 +53,7 @@ If the config file turns on the HTTP API, publish its TCP port too. [Monitor the
 
 ## Build from source
 
-You need a recent stable [Rust](https://www.rust-lang.org/tools/install) toolchain. The image builds with Rust 1.94.
+You need a recent stable [Rust](https://www.rust-lang.org/tools/install) toolchain. The image builds with Rust 1.100.
 
 ```sh
 git clone https://github.com/moqtail/moqtail.git
@@ -82,7 +82,7 @@ cargo build -p relay --release --no-default-features
 From the repository root:
 
 ```sh
-docker build -f apps/relay/Dockerfile -t moqtail-relay .
+docker build --target relay -t moqtail-relay .
 ```
 
 ## More information

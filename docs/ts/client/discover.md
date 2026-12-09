@@ -83,6 +83,8 @@ Call `tracks.cancel()` to stop the pushes.
 
 The relay refuses a second `subscribeNamespace()` whose prefix overlaps one you have, and the same for `subscribeTracks()`, with `PREFIX_OVERLAP`. The two kinds don't conflict with each other.
 
+When the relay closes or resets the request without answering it, `subscribeNamespace()` and `subscribeTracks()` throw a `RequestClosedError`. Only that request failed, and the session stays up.
+
 ## More information
 
 - [`MOQtailClient`](/ts/api/client/classes/MOQtailClient)
@@ -90,3 +92,4 @@ The relay refuses a second `subscribeNamespace()` whose prefix overlaps one you 
 - [`Tuple`](/ts/api/model/classes/Tuple) and [`FullTrackName`](/ts/api/model/classes/FullTrackName)
 - [`Publish`](/ts/api/model/interfaces/Publish), [`PublishDone`](/ts/api/model/interfaces/PublishDone) and [`PublishSkipped`](/ts/api/model/interfaces/PublishSkipped)
 - [`RequestOk`](/ts/api/model/interfaces/RequestOk) and [`RequestError`](/ts/api/model/interfaces/RequestError)
+- [`RequestClosedError`](/ts/api/model/classes/RequestClosedError)

@@ -140,8 +140,8 @@ A link that is down has `"up": false` and the reason in `last_error`. `adverts` 
 To see a track cross the mesh, publish on relay A and subscribe on relay B with the Rust CLI client, from a checkout of the repository:
 
 ```sh
-cargo run --bin client -- -c publish-namespace -s moqt://relay-a.example.com:4433 -n meshtest
-cargo run --bin client -- -c subscribe -s moqt://relay-b.example.com:4433 -n meshtest
+cargo run --bin client -- run publish-namespace -s moqt://relay-a.example.com:4433 -n meshtest
+cargo run --bin client -- run subscribe -s moqt://relay-b.example.com:4433 -n meshtest
 ```
 
 The subscriber logs each object it receives, and relay A logs `Advertising Tuple { fields: [meshtest] } to peer ...`.

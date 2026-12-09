@@ -17,12 +17,14 @@
 import { getHandlerForRequestStreamMessage } from '@/client/handler/handler'
 import { SubscribeRequest } from '@/client/request/subscribe'
 import { RequestStream } from '@/client/request_stream'
-import { InternalError, ProtocolViolationError } from '@/model/error/error'
+import { PeerStreamResetError } from '@/client/util/stream_reset'
+import { InternalError, ProtocolViolationError, RequestClosedError } from '@/model/error/error'
 import type { GoAway, Message } from '@/model/messages'
 import type { StreamResetCode } from '@/model/error/stream_reset'
 import type { Tuple } from '@/model/common/tuple'
+import { errorMessage } from '@/util/error'
 import { logger } from '@/util/logger'
-import type { Session } from './session'
+import { closeSession, type Session } from './session'
 
 /**
  * Opens a bidi request stream for `first` and starts reading responses off it.
@@ -139,7 +141,7 @@ export async function pumpRequestStream(
   // §10.5: the response is the first message on the response stream, so anything
   // arriving here means the request was answered.
   let answered = false
-  let closedBy: unknown
+  let failure: unknown
 
   try {
     while (true) {
@@ -158,8 +160,10 @@ export async function pumpRequestStream(
       answered = true
     }
   } catch (error) {
-    if (session.closing(error)) closedBy = error
-    else logger.error('MOQtailClient', `request stream for requestId=${requestId} failed`, error)
+    failure = error
+    if (!session.closing(error)) {
+      logger.error('MOQtailClient', `request stream for requestId=${requestId} failed`, error)
+    }
 
     // A subscription whose request stream breaks is over; a migrated one lives on
     const request = client.requests.get(requestId)
@@ -170,13 +174,40 @@ export async function pumpRequestStream(
     if (!requestStream.migrated) {
       session.requestStreams.delete(requestId)
       // A stream that dies before answering leaves the caller awaiting forever.
-      if (!answered) {
-        const reason =
-          closedBy ?? new InternalError('MOQtailClient', `Request stream closed before answering request ${requestId}`)
-        client.requests.get(requestId)?.reject(reason)
-      }
+      if (!answered) client.requests.get(requestId)?.reject(unanswered(requestId, failure))
     }
   }
+}
+
+/**
+ * Ends a request that failed with `error`. A request the peer closed or reset unanswered fails
+ * alone (moqt-22 §6.4.2), so it is forgotten and the session stays up. Anything else ends the session.
+ */
+export async function failRequest(
+  session: Session,
+  requestId: bigint,
+  context: string,
+  error: unknown,
+): Promise<never> {
+  if (!(error instanceof RequestClosedError)) {
+    await closeSession(session, new InternalError(context, errorMessage(error)))
+    throw error
+  }
+
+  const { client } = session
+  client.requests.delete(requestId)
+  client.requestIdMap.removeMappingByRequestId(requestId)
+  client.subscriptionAliasMap.delete(requestId)
+  await closeRequestStream(session, requestId)
+  throw error
+}
+
+/** What a request whose stream ended before an answer is rejected with. */
+export function unanswered(requestId: bigint, failure: unknown): unknown {
+  if (failure === undefined) return new RequestClosedError('MOQtailClient', requestId)
+  if (failure instanceof PeerStreamResetError) return new RequestClosedError('MOQtailClient', requestId, failure.code)
+
+  return failure
 }
 
 if (import.meta.vitest) {

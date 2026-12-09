@@ -44,6 +44,7 @@
     }
   },
   "scripts": {
+    "prepare": "npm run transpile",
     "transpile": "tsdown",
     "build": "tsc --noEmit && npm run transpile",
     "test": "vitest",

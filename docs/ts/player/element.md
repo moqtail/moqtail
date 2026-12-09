@@ -107,17 +107,25 @@ video.videoRenditions.selectedIndex = -1
 
 No selected rendition means automatic switching. Where nothing switches automatically, as in a VOD stream, the playing rendition shows as selected. [Control adaptive bitrate](/ts/player/abr#pick-a-rendition-by-hand) has the details.
 
-## Use the player behind it
-
-`video.player` is the `MOQtailPlayer` for the current `src`. It is `undefined` without a `src`, or when the element could not build a player, which it reports with `error`. The element builds the player when `src` is set, so you can listen to it right after:
+`video.activeVideoRendition` is the video rendition playing now, or `undefined` before one plays. `videoRenditions` fires `activechange` when it changes:
 
 ```ts
-video.src = 'moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog'
-video.player?.on('statechange', (state) => console.log(state))
-video.player?.on('renditionchange', (_source, rendition) => console.log('now playing', rendition.id))
+video.videoRenditions.addEventListener('activechange', () => {
+  console.log('Playing', video.activeVideoRendition?.id)
+})
 ```
 
-Every new `src` gets a new player, so add your listeners again after each one.
+## Use the player behind it
+
+`video.player` is the `MOQtailPlayer` for the current `src`. It is `undefined` without a `src`, or when the element could not build a player, which it reports with `error`.
+
+Every new `src` gets a new player. To listen to the player whatever the `src`, use `video.on()` and `video.off()`. They take the player's events, and a listener stays on each new player. A replaced player's events don't reach it, not even while that player shuts down:
+
+```ts
+video.on('statechange', (state) => console.log(state))
+video.on('renditionchange', (_source, rendition) => console.log('now playing', rendition.id))
+video.src = 'moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog'
+```
 
 ## Listen for events
 

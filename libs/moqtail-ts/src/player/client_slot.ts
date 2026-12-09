@@ -21,15 +21,14 @@
 
 import { MOQtailClient } from '@/client/client'
 import type { MOQtailClientOptions } from '@/client/types'
-import type { MOQtailPlayerOptions } from '@/player/player'
 import { DEFAULT_RECONNECT_ATTEMPTS } from '@/player/constants'
 import { backoffDelay, sleep } from '@/player/util/async'
 import { canonicalJson } from '@/player/util/json'
 import { logger } from '@/util/logger'
 import { PlayerError } from './error'
 
-/** The `client` player options, with the extensions' setup options merged in. */
-export type ClientOptions = NonNullable<MOQtailPlayerOptions['client']>
+/** The `client` player options when they aren't a client, with the plugins' setup options merged in. */
+export type ClientOptions = Omit<MOQtailClientOptions, 'url'>
 
 /** What the slot tells each player holding the client. */
 export interface SlotMember {
@@ -43,6 +42,7 @@ interface Slot {
   client: MOQtailClient | undefined
   origin: string | undefined
   key: string | undefined
+  reconnectAttempts: number
   /** Resolves to the current client; replaced while a lost session is recreated. */
   connecting: Promise<MOQtailClient> | undefined
   players: Set<SlotMember>
@@ -65,6 +65,7 @@ function slot(): Slot {
     client: undefined,
     origin: undefined,
     key: undefined,
+    reconnectAttempts: DEFAULT_RECONNECT_ATTEMPTS,
     connecting: undefined,
     players: new Set(),
     disposing: undefined,
@@ -92,9 +93,14 @@ export function currentClient(): MOQtailClient {
  * Joins `member` to the client, creating it if needed. Concurrent players share one
  * attempt, which retries with backoff; if it fails, every waiter rejects and the slot clears.
  */
-export function acquire(member: SlotMember, origin: string, options: ClientOptions): Promise<MOQtailClient> {
+export function acquire(
+  member: SlotMember,
+  origin: string,
+  options: ClientOptions,
+  reconnectAttempts = DEFAULT_RECONNECT_ATTEMPTS,
+): Promise<MOQtailClient> {
   const s = slot()
-  const key = clientKey(options)
+  const key = clientKey(options, reconnectAttempts)
   check(origin, key)
   s.players.add(member)
 
@@ -102,6 +108,7 @@ export function acquire(member: SlotMember, origin: string, options: ClientOptio
 
   s.origin = origin
   s.key = key
+  s.reconnectAttempts = reconnectAttempts
   s.abort = new AbortController()
 
   const disposing = s.disposing
@@ -143,12 +150,13 @@ export async function release(member: SlotMember, after: Promise<unknown>): Prom
   if (s.disposing === disposing) s.disposing = undefined
 }
 
-/** Setup options and transport options with sorted keys, and the attempt count. Equal keys mean the same session. */
-export function clientKey(options: ClientOptions): string {
+/** The options with sorted keys and their defaults filled in. Equal keys mean the same session. */
+export function clientKey(options: ClientOptions, reconnectAttempts = DEFAULT_RECONNECT_ATTEMPTS): string {
   return canonicalJson({
-    setup: options.setupOptions ?? {},
-    transport: options.transportOptions ?? {},
-    reconnectAttempts: options.reconnectAttempts ?? DEFAULT_RECONNECT_ATTEMPTS,
+    ...options,
+    setupOptions: options.setupOptions ?? {},
+    transportOptions: options.transportOptions ?? {},
+    reconnectAttempts,
   })
 }
 
@@ -159,10 +167,10 @@ function clear(s: Slot): void {
 
 /** Creates the client, attaches the slot's listener, then runs the handshake. */
 async function open(s: Slot, origin: string, options: ClientOptions): Promise<MOQtailClient> {
-  const transport = options.transportOptions
+  const { transportOptions: transport, ...clientOptions } = options
   const client = factory.createClient({
+    ...clientOptions,
     url: origin,
-    ...(options.setupOptions && { setupOptions: options.setupOptions }),
     // A copy, because the client appends its versions to `protocols`
     ...(transport && {
       transportOptions: { ...transport, ...(transport.protocols && { protocols: [...transport.protocols] }) },
@@ -230,7 +238,6 @@ async function retry(
   onAttempt?: (attempt: number) => void,
 ): Promise<MOQtailClient> {
   const signal = s.abort.signal
-  const attempts = options.reconnectAttempts ?? DEFAULT_RECONNECT_ATTEMPTS
   let target = origin
 
   for (let failed = 0; ;) {
@@ -244,7 +251,9 @@ async function retry(
       if (cause instanceof Moved) target = cause.uri
 
       if (!available()) continue
-      if (++failed >= attempts) throw new PlayerError('SESSION_LOST', `Could not connect to ${target}`, { cause })
+      if (++failed >= s.reconnectAttempts) {
+        throw new PlayerError('SESSION_LOST', `Could not connect to ${target}`, { cause })
+      }
       await sleep(backoffDelay(failed - 1), signal)
     }
   }
@@ -321,15 +330,20 @@ if (import.meta.vitest) {
       expect(() => acquire(member(), ORIGIN, {})).toThrow(expect.objectContaining({ code: 'UNSUPPORTED_ORIGIN' }))
 
       // Same setup written differently is the same key
-      expect(clientKey({ ...ssts, reconnectAttempts: 5 })).toBe(clientKey(ssts))
+      expect(clientKey(ssts, 5)).toBe(clientKey(ssts))
+      expect(clientKey({ ...ssts, dataStreamTimeoutMs: 500 })).not.toBe(clientKey(ssts))
+    })
+
+    test('every client option reaches the client', async () => {
+      await acquire(member(), ORIGIN, { dataStreamTimeoutMs: 500, enableDatagrams: true })
+      expect(fakes.clients[0]!.options).toEqual({ url: ORIGIN, dataStreamTimeoutMs: 500, enableDatagrams: true })
     })
 
     test('a failed connection rejects every waiter and clears the slot', async () => {
       fakes.restore()
       fakes = fakeClients(() => Promise.reject(new Error('refused')))
 
-      const failing = { reconnectAttempts: 1 }
-      const waiters = [acquire(member(), ORIGIN, failing), acquire(member(), ORIGIN, failing)]
+      const waiters = [acquire(member(), ORIGIN, {}, 1), acquire(member(), ORIGIN, {}, 1)]
       for (const waiter of waiters) await expect(waiter).rejects.toMatchObject({ code: 'SESSION_LOST' })
       expect(() => check('moqt://other.example.com/app', clientKey({}))).not.toThrow()
     })
@@ -419,7 +433,7 @@ if (import.meta.vitest) {
       fakes.restore()
       fakes = fakeClients((i) => (i === 0 ? Promise.resolve() : Promise.reject(new Error('gone'))))
       const a = member()
-      await acquire(a, ORIGIN, { reconnectAttempts: 1 })
+      await acquire(a, ORIGIN, {}, 1)
 
       fakes.clients[0]!.drop()
       await flush()

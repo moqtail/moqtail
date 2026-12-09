@@ -25,7 +25,7 @@ export const MEDIA_PRIORITY = 128
 /** Default limit for a decompressed catalog or timeline payload (`opts.maxCatalogBytes`). */
 export const DEFAULT_MAX_CATALOG_BYTES = 16 * 1024 * 1024
 
-/** Default `opts.client.reconnectAttempts`. */
+/** Default `opts.reconnectAttempts`. */
 export const DEFAULT_RECONNECT_ATTEMPTS = 5
 
 /** Default wait for the first catalog or timeline object (`opts.catalogTimeoutMs`). */

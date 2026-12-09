@@ -104,6 +104,18 @@ export class Renditions {
     for (const [source, listed] of this.#listed) this.#remove(source, listed)
   }
 
+  /** The playing rendition of the selected video track. */
+  activeVideo(): VideoRendition | undefined {
+    for (const listed of this.#listed.values()) {
+      if (listed.role !== 'video' || !listed.track.selected) continue
+
+      const active = [...listed.renditions.values()].find((r) => r.active)
+      if (active) return active as VideoRendition
+    }
+
+    return undefined
+  }
+
   #add(source: Source, role: 'video' | 'audio'): Listed {
     let listed: Listed
     if (role === 'video') {

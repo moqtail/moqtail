@@ -216,7 +216,7 @@ api:
 The tracks are under the namespace `metrics.moq.arpa/v1/<metrics_resource_id>`: a `catalog` that describes each metric, `4` with a sample every second, and `6` with a sample every ten seconds. `metrics_resource_id` is 16 lowercase hexadecimal characters. Without it, the relay makes up a new one each time it starts. Each sample is a group, so a client can also fetch recent samples from the relay's cache. To read track `4` with the Rust CLI client:
 
 ```sh
-cargo run --bin client -- -c subscribe -s moqt://localhost:4433 -n metrics.moq.arpa/v1/0123456789abcdef -T 4
+cargo run --bin client -- run subscribe -s moqt://localhost:4433 -n metrics.moq.arpa/v1/0123456789abcdef -T 4
 ```
 
 ## More information

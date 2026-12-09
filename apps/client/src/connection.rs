@@ -29,7 +29,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument, debug, error, info, warn};
 use wtransport::endpoint::ConnectOptions;
 use wtransport::quinn;
 use wtransport::quinn::TransportConfig;
@@ -155,7 +155,7 @@ impl MoqConnection {
     info!("Server allows {peer_max_filter_ranges} filter ranges per request");
 
     let (goaway_tx, goaway_rx) = oneshot::channel();
-    tokio::spawn(watch_control_stream(control_stream, goaway_tx));
+    tokio::spawn(watch_control_stream(control_stream, goaway_tx).in_current_span());
 
     Ok((
       MoqConnection {

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::connection::MoqConnection;
-use crate::filter_spec::{check_limit, object_filter};
+use crate::run::filter_spec::{check_limit, object_filter};
 use anyhow::Result;
 use moqtail::model::common::location::Location;
 use moqtail::model::common::tuple::{Tuple, TupleField};

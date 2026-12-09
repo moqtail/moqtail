@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+import type { StreamResetCode } from './stream_reset'
 
 /**
  * @public
@@ -153,6 +154,22 @@ export class TrackNameError extends MOQtailError {
     public details: string,
   ) {
     super(`Track naming error: [${context}], [${details}]`)
+  }
+}
+
+/**
+ * @public
+ * The peer closed or reset a request's stream before answering it. Only that request failed: the
+ * session stays up (moqt-22 §6.4.2).
+ */
+export class RequestClosedError extends MOQtailError {
+  constructor(
+    public context: string,
+    public requestId: bigint,
+    /** The code the peer reset the stream with, if it reset it rather than closing it. */
+    public resetCode?: StreamResetCode,
+  ) {
+    super(`[${context}] request ${requestId} closed before an answer`)
   }
 }
 

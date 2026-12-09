@@ -14,8 +14,8 @@
 
 use crate::cli::DeliveryMode;
 use crate::connection::MoqConnection;
-use crate::filter_spec::{FetchMarkerSpec, ObjectPropertySpec};
-use crate::utils::should_log;
+use crate::run::filter_spec::{FetchMarkerSpec, ObjectPropertySpec};
+use crate::run::utils::should_log;
 use anyhow::Result;
 use bytes::Bytes;
 use moqtail::model::common::location::Location;
@@ -46,6 +46,7 @@ use moqtail::transport::connection::{TransportConnection, TransportSendStream};
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, SendDataStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info};
@@ -94,6 +95,12 @@ pub struct Content {
   pub gap_properties: bool,
   /// Stamp each Object with its send time in the LOC Timestamp property.
   pub timestamp: bool,
+  /// Payload size of each group's first Object, like a video keyframe; `None`
+  /// gives it the same size as the rest.
+  pub keyframe_size: Option<usize>,
+  /// Payload size read as each Object is built, so a perf run can change the
+  /// bitrate while publishing; `None` keeps the configured size.
+  pub live_payload_size: Option<Arc<AtomicUsize>>,
 }
 
 pub struct PublishNamespaceConfig {
@@ -405,6 +412,15 @@ impl DataConfig {
     ))
   }
 
+  /// The payload size of the `i`th Object of a group.
+  fn payload_size_of(&self, i: u64) -> usize {
+    match (self.content.keyframe_size, &self.content.live_payload_size) {
+      (Some(size), _) if i == 0 => size,
+      (_, Some(live)) => live.load(Ordering::Relaxed),
+      _ => self.payload_size,
+    }
+  }
+
   /// The subgroup the `i`th Object of a group goes to.
   fn subgroup_of(&self, i: u64) -> u64 {
     i % self.content.subgroups_per_group.max(1)
@@ -468,6 +484,36 @@ impl DataConfig {
       }
     }
     properties
+  }
+}
+
+/// The groups, by index, whose IDs fall between `start` and `end`. Only those: a perf
+/// publisher's group count is unbounded.
+fn fetch_groups(config: &DataConfig, start: &Location, end: &Location) -> std::ops::Range<u64> {
+  let step = config.group_id_step.max(1);
+  let last = (end.group / step).saturating_add(1).min(config.group_count);
+  start.group.div_ceil(step)..last
+}
+
+/// Spaces Objects an interval apart from when the first was due, so the time spent
+/// sending each one does not slow the rate down.
+struct Pacer {
+  interval: Duration,
+  next: tokio::time::Instant,
+}
+
+impl Pacer {
+  fn new(interval: Duration) -> Self {
+    Self {
+      interval,
+      next: tokio::time::Instant::now(),
+    }
+  }
+
+  async fn wait(&mut self) {
+    // A late Object is not made up for with a burst.
+    self.next = (self.next + self.interval).max(tokio::time::Instant::now());
+    tokio::time::sleep_until(self.next).await;
   }
 }
 
@@ -633,7 +679,7 @@ async fn send_fetch_objects(
 
   // Groups go out in the order the FETCH asked for; the Objects within each group
   // ascend either way.
-  let mut groups: Vec<u64> = (0..config.group_count).collect();
+  let mut groups: Vec<u64> = fetch_groups(config, start, end).collect();
   if fetch.group_order() == GroupOrder::Descending {
     groups.reverse();
   }
@@ -675,7 +721,7 @@ async fn send_fetch_objects(
         object_id,
         properties: Some(config.object_properties(g, i)),
         object_status: None,
-        payload: Some(Bytes::from(generate_payload(config.payload_size))),
+        payload: Some(Bytes::from(generate_payload(config.payload_size_of(i)))),
       };
       let object = Object::try_from_subgroup(
         subgroup_obj,
@@ -844,7 +890,7 @@ async fn send_datagrams(
   config: &DataConfig,
   published: &Published,
 ) -> Result<()> {
-  let interval = Duration::from_millis(config.interval);
+  let mut pacer = Pacer::new(Duration::from_millis(config.interval));
   info!(
     "Sending datagrams: {} groups, {} objects/group, object-id step {}, group-id step {}, {} byte payloads",
     config.group_count,
@@ -858,7 +904,7 @@ async fn send_datagrams(
     let group_id = g * config.group_id_step;
     for i in 0..config.objects_per_group {
       let object_id = i * config.object_id_step;
-      let payload = generate_payload(config.payload_size);
+      let payload = generate_payload(config.payload_size_of(i));
       // A datagram has no subgroup; it takes the priority of the one it would
       // have gone to.
       let priority = config.priority_of(config.subgroup_of(i));
@@ -885,7 +931,7 @@ async fn send_datagrams(
         );
         // Recorded as published: a FETCH can still have it.
         published.record(group_id, object_id).await;
-        tokio::time::sleep(interval).await;
+        pacer.wait().await;
         continue;
       }
 
@@ -898,7 +944,10 @@ async fn send_datagrams(
           if should_log(total) {
             info!(
               "Sent datagram: group={}, object={}, priority={}, size={} bytes",
-              group_id, object_id, priority, config.payload_size
+              group_id,
+              object_id,
+              priority,
+              config.payload_size_of(i)
             );
           } else {
             debug!("Sent datagram: group={}, object={}", group_id, object_id);
@@ -912,7 +961,7 @@ async fn send_datagrams(
         }
       }
 
-      tokio::time::sleep(interval).await;
+      pacer.wait().await;
     }
 
     if let Some(status) = config.closing_status(g) {
@@ -956,7 +1005,7 @@ async fn send_via_streams(
   config: &DataConfig,
   published: &Published,
 ) -> Result<()> {
-  let interval = Duration::from_millis(config.interval);
+  let mut pacer = Pacer::new(Duration::from_millis(config.interval));
   info!(
     "Sending via streams: {} groups, {} objects/group in {} subgroups, object-id step {}, group-id step {}, {} byte payloads",
     config.group_count,
@@ -1035,7 +1084,7 @@ async fn send_via_streams(
         object_id,
         properties: Some(config.object_properties(g, i)),
         object_status: None,
-        payload: Some(Bytes::from(generate_payload(config.payload_size))),
+        payload: Some(Bytes::from(generate_payload(config.payload_size_of(i)))),
       };
       let object = Object::try_from_subgroup(
         subgroup_obj,
@@ -1057,7 +1106,10 @@ async fn send_via_streams(
           if should_log(total) {
             info!(
               "Sent object: group={}, subgroup={}, object={}, size={} bytes",
-              group_id, subgroup, object_id, config.payload_size
+              group_id,
+              subgroup,
+              object_id,
+              config.payload_size_of(i)
             );
           } else {
             debug!(
@@ -1074,7 +1126,7 @@ async fn send_via_streams(
         }
       }
       stream.prev_object_id = Some(object_id);
-      tokio::time::sleep(interval).await;
+      pacer.wait().await;
     }
 
     // The group's closing status goes on the stream that carries its last Object.
@@ -1130,7 +1182,7 @@ fn generate_payload(size: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-  use super::{Content, DataConfig, ObjectStatus, objects_to_send};
+  use super::{Content, DataConfig, ObjectStatus, fetch_groups, objects_to_send};
   use crate::cli::DeliveryMode;
   use moqtail::model::common::location::Location;
 
@@ -1187,6 +1239,15 @@ mod tests {
 
   fn loc(group: u64, object: u64) -> Location {
     Location::new(group, object)
+  }
+
+  #[test]
+  fn a_fetch_lists_only_the_groups_its_range_holds() {
+    // Group IDs 0, 3, 6 … 27: IDs 4 to 6 hold only group 2 (ID 6).
+    assert_eq!(fetch_groups(&config(0), &loc(4, 0), &loc(6, 0)), 2..3);
+    assert_eq!(fetch_groups(&config(0), &loc(0, 0), &loc(6, 0)), 0..3);
+    // A range past the last group stops at it.
+    assert_eq!(fetch_groups(&config(0), &loc(25, 0), &loc(100, 0)), 9..10);
   }
 
   #[test]

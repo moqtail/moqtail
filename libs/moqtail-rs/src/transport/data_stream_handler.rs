@@ -42,7 +42,7 @@ use crate::model::error::ParseError;
 use crate::model::property::object_property::validate_prior_gaps;
 use crate::transport::connection::{TransportReadError, TransportRecvStream, TransportSendStream};
 use crate::transport::qlog;
-use tracing::{debug, error, info, trace};
+use tracing::{Instrument, debug, error, info, trace};
 
 type ObjectParseResult = Result<
   (
@@ -835,40 +835,44 @@ impl RecvDataStream {
 
       // Spawn the read task that will continuously read from the stream
       // and queue what it parses
-      tokio::spawn(async move {
-        match Self::read(
-          recv_stream,
-          is_closed,
-          header_info,
-          pending_fetches,
-          items,
-          malformed_track,
-          notify.clone(),
-          qlog_conn,
-        )
-        .await
-        {
-          Ok(_) => {
-            read_outcome.store(READ_FINISHED, Ordering::Release);
-            debug!("RecvDataStream read task completed successfully")
-          }
-          Err(e) => {
-            read_outcome.store(READ_ABORTED, Ordering::Release);
-            notify.notify_waiters();
-            match e {
-              // Not connected: nothing to report, the caller handles it.
-              RecvDataStreamReadError::StreamClosed => debug!("Stream is closed, returning EOF"),
-              // A publisher may leave a stream open between Objects; going quiet is not a
-              // fault, so it is reported, not logged as an error.
-              RecvDataStreamReadError::ParseError(ParseError::Timeout { .. }) => info!(
-                "Data stream closed after {}s without data",
-                DATA_STREAM_TIMEOUT.as_secs()
-              ),
-              e => error!("RecvDataStream read task encountered an error: {:?}", e),
+      tokio::spawn(
+        async move {
+          match Self::read(
+            recv_stream,
+            is_closed,
+            header_info,
+            pending_fetches,
+            items,
+            malformed_track,
+            notify.clone(),
+            qlog_conn,
+          )
+          .await
+          {
+            Ok(_) => {
+              read_outcome.store(READ_FINISHED, Ordering::Release);
+              debug!("RecvDataStream read task completed successfully")
+            }
+            Err(e) => {
+              read_outcome.store(READ_ABORTED, Ordering::Release);
+              notify.notify_waiters();
+              match e {
+                // Not connected: nothing to report, the caller handles it.
+                RecvDataStreamReadError::StreamClosed => debug!("Stream is closed, returning EOF"),
+                // A publisher may leave a stream open between Objects; going quiet is not a
+                // fault, so it is reported, not logged as an error.
+                RecvDataStreamReadError::ParseError(ParseError::Timeout { .. }) => info!(
+                  "Data stream closed after {}s without data",
+                  DATA_STREAM_TIMEOUT.as_secs()
+                ),
+                e => error!("RecvDataStream read task encountered an error: {:?}", e),
+              }
             }
           }
         }
-      });
+        // Logs from the read task belong to whatever span read the stream.
+        .in_current_span(),
+      );
     }
 
     loop {

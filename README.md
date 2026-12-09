@@ -34,11 +34,12 @@ MOQtail is an IETF-compliant MOQT toolkit for building publisher, subscriber and
 
 ## Packages
 
-| Package                                                                                     | Install                             | What it is                                                                                     |
-| ------------------------------------------------------------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------- |
-| [`moqtail`](https://www.npmjs.com/package/moqtail) (npm)                                    | [Browser library](#browser-library) | MOQT client and MSF/CMSF player for the browser, with the `<moqtail-video>` web component      |
-| [`moqtail`](https://crates.io/crates/moqtail) (crates.io)                                   | [Rust library](#rust-library)       | The MOQT protocol in Rust: control messages, data streams, parameters, properties and catalogs |
-| [`ghcr.io/moqtail/relay`](https://github.com/orgs/moqtail/packages/container/package/relay) | [Relay](#relay)                     | The deployable relay that forwards MoQ traffic between publishers and subscribers              |
+| Package                                                                                       | Install                             | What it is                                                                                     |
+| --------------------------------------------------------------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------- |
+| [`moqtail`](https://www.npmjs.com/package/moqtail) (npm)                                      | [Browser library](#browser-library) | MOQT client and MSF/CMSF player for the browser, with the `<moqtail-video>` web component      |
+| [`moqtail`](https://crates.io/crates/moqtail) (crates.io)                                     | [Rust library](#rust-library)       | The MOQT protocol in Rust: control messages, data streams, parameters, properties and catalogs |
+| [`ghcr.io/moqtail/relay`](https://github.com/orgs/moqtail/packages/container/package/relay)   | [Relay](#relay)                     | The deployable relay that forwards MoQ traffic between publishers and subscribers              |
+| [`ghcr.io/moqtail/client`](https://github.com/orgs/moqtail/packages/container/package/client) | [Client](apps/client)               | Test client and relay load tester (`perf`)                                                     |
 
 ## Browser library
 

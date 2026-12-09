@@ -66,7 +66,7 @@ The first build takes a few minutes. The client, `target/debug/client`, publishe
 In the same terminal:
 
 ```sh
-./target/debug/client -c publish --server moqt://localhost:4433
+./target/debug/client run publish --server moqt://localhost:4433
 ```
 
 The client connects over WebTransport, its default, and publishes the track `demo` in the namespace `moqtail`. It sends one object a second, ten objects to a group, each with 1200 bytes of test payload:
@@ -84,7 +84,7 @@ Leave it running.
 In a third terminal, go to the `moqtail` folder and subscribe to the track for five seconds:
 
 ```sh
-./target/debug/client -c subscribe --server moqt://localhost:4433 --duration 5
+./target/debug/client run subscribe --server moqt://localhost:4433 --duration 5
 ```
 
 The subscriber asks the relay for `moqtail/demo`, starting with the next object. Each object the publisher sends arrives through the relay:
@@ -110,7 +110,7 @@ INFO relay::server::session: New session: connection_id=1711044711 transport=web
 Run the subscriber again, with `--transport quic`:
 
 ```sh
-./target/debug/client -c subscribe --server moqt://localhost:4433 --transport quic --duration 5
+./target/debug/client run subscribe --server moqt://localhost:4433 --transport quic --duration 5
 ```
 
 The objects arrive as before. This time the relay's log says `transport=quic`. The relay took both connections on the same port, and it forwards what the WebTransport publisher sends to the raw QUIC subscriber. The publisher takes `--transport quic` too.

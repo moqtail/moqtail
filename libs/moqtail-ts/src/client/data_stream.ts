@@ -128,6 +128,7 @@ export class RecvStream {
   readonly #groupOrder: GroupOrder
   readonly #reporter: DataStreamReporter
   readonly #events: Emitter<ClientEvents> | undefined
+  #stopped: { reason: unknown; stream: 'cancelled' | 'open' } | undefined
   private constructor(
     readonly header: Header,
     reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -146,7 +147,7 @@ export class RecvStream {
     this.stream = new ReadableStream<FetchObject | SubgroupObject>({
       start: (controller) => this.#ingestLoop(controller),
       // Forwarded, not dropped: the reason is what carries the reset code to the peer.
-      cancel: (reason) => this.#reader.cancel(reason),
+      cancel: (reason) => this.#stop(reason, 'cancelled'),
     })
   }
 
@@ -278,7 +279,13 @@ export class RecvStream {
 
         const { done, value } = readResult
         if (done) {
-          if (this.#internalBuffer.remaining > 0) {
+          // Stopping reading ends the pending read the same way a FIN does
+          if (this.#stopped) {
+            const code = streamResetCodeOf(this.#stopped.reason)
+            logger.debug('data_stream', `RecvStream stopped type=${this.header.type} code=${code}`)
+            this.#reporter.end('reset', code)
+            if (this.#stopped.stream === 'open') controller.close()
+          } else if (this.#internalBuffer.remaining > 0) {
             logger.error(
               'data_stream',
               `RecvStream closed with incomplete data remaining=${this.#internalBuffer.remaining}`,
@@ -321,7 +328,12 @@ export class RecvStream {
   /** Asks the peer to stop sending on this stream, reporting `code` (§3.3.3). */
   async stopSending(code: StreamResetCode): Promise<void> {
     logger.debug('data_stream', `RecvStream stopSending type=${this.header.type} code=${code}`)
-    await this.#reader.cancel(streamResetReason(code)).catch(() => {})
+    await this.#stop(streamResetReason(code), 'open').catch(() => {})
+  }
+
+  #stop(reason: unknown, stream: 'cancelled' | 'open'): Promise<void> {
+    this.#stopped ??= { reason, stream }
+    return this.#reader.cancel(reason)
   }
 }
 
@@ -493,7 +505,7 @@ if (import.meta.vitest) {
 }
 
 if (import.meta.vitest) {
-  const { describe, test, expect } = import.meta.vitest
+  const { describe, test, expect, vi } = import.meta.vitest
   const { ObjectStatus } = await import('@/model/data/constant')
   const { Emitter } = await import('@/util/emitter')
   type DataEvent = import('./data_event').DataEvent
@@ -592,6 +604,28 @@ if (import.meta.vitest) {
           resetCode: StreamResetCode.DeliveryTimeout,
         })
       }
+    })
+
+    test('report stopping mid-object as a reset, not an error', async () => {
+      const consoleError = vi.spyOn(console, 'error')
+      const header = Header.newSubgroup(SubgroupHeaderType.fromProperties(false, 0, false), 1n, 0n, 0, 0)
+      const readable = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          controller.enqueue(header.serialize().toUint8Array())
+          // An object that promises 10 payload bytes and sends none
+          controller.enqueue(new Uint8Array([0x00, 0x0a]))
+        },
+      })
+      const { events, emitter } = observe()
+      const recv = await RecvStream.new(readable, undefined, emitter)
+
+      const drained = drain(recv)
+      await recv.stopSending(StreamResetCode.Cancelled)
+      await drained
+
+      expect(events.at(-1)).toMatchObject({ kind: 'end', reason: 'reset', resetCode: StreamResetCode.Cancelled })
+      expect(consoleError).not.toHaveBeenCalled()
+      consoleError.mockRestore()
     })
   })
 }

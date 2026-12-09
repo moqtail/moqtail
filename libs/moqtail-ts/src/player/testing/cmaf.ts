@@ -100,7 +100,7 @@ export async function cmafChain(
   )
 
   if (options.reconnectAttempts)
-    Object.assign(chain.host.player.options, { client: { reconnectAttempts: options.reconnectAttempts } })
+    Object.assign(chain.host.player.options, { reconnectAttempts: options.reconnectAttempts })
 
   let source!: SwitchingSetSource
   let sink!: CollectingSink

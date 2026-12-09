@@ -356,8 +356,9 @@ if (import.meta.vitest) {
         activateSwitching: 2n,
         setRank: 0,
         subscriberBufferMs: 250n,
-        algorithmParams: [25n, 2n, 0n],
-      }
+        rhoPct: 25n,
+        uMin: 2n,
+      } as const
 
       const pending = client.subscribe({
         fullTrackName: ftn,

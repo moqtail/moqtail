@@ -15,15 +15,16 @@
  */
 
 import type { Setup } from '@/model/messages'
+import type { SstsAlgorithm } from '@/model/parameters'
 
-/** @public The algorithms `ssts()` offers by default: 0 (the draft's default) and demo-abr's 0xff01. */
-export const SSTS_ALGORITHMS: readonly bigint[] = [0n, 0xff01n]
+/** @public The algorithms `ssts()` offers by default: 0 (the draft's default) and MOQtail's Backpressure, 0xff04. */
+export const SSTS_ALGORITHMS: readonly SstsAlgorithm[] = [{ algorithmId: 0n }, { algorithmId: 0xff04n }]
 
 /**
  * The negotiated algorithms: those of `preferred` that the peer's SETUP lists, in our order.
  * Empty when it lists none or omits the option, which prohibits SSTS (SSTS 3).
  */
-export function sstsAlgorithms(serverSetup: Setup, preferred: readonly bigint[]): bigint[] {
+export function sstsAlgorithms(serverSetup: Setup, preferred: readonly SstsAlgorithm[]): SstsAlgorithm[] {
   const offered = serverSetup.options.sstsAlgorithms
-  return preferred.filter((a) => offered?.includes(a))
+  return preferred.filter((a) => offered?.includes(a.algorithmId))
 }

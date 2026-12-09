@@ -18,6 +18,7 @@
 
 import { byte, flag, kvps, location, text, tuple, varint, wrapped } from './codec'
 import type { Codec, Entry } from './codec'
+import type { BaseByteBuffer, ByteBuffer } from './common/byte_buffer'
 import { GroupOrder, SwitchMode, TokenAliasType } from './constants'
 import { ProtocolViolationError } from './error/error'
 import { FILTER_FIELDS, locationFilter } from './parameters'
@@ -29,6 +30,7 @@ import type {
   RangeFilter,
   SetupOptions,
   SwitchFrom,
+  SstsAlgorithm,
   SwitchingSetAssignment,
 } from './parameters'
 
@@ -135,8 +137,8 @@ const switchFrom: Codec<SwitchFrom> = wrapped([
   },
 ])
 
-const switchingSetAssignment: Codec<SwitchingSetAssignment> = wrapped([
-  (buf): SwitchingSetAssignment => {
+const switchingSetAssignment: Codec<SwitchingSetAssignment> = wrapped<SwitchingSetAssignment>([
+  (buf) => {
     const switchingSetId = buf.getVI()
     const algorithmId = buf.getVI()
     const throughputThresholdKbps = buf.getVI()
@@ -151,32 +153,13 @@ const switchingSetAssignment: Codec<SwitchingSetAssignment> = wrapped([
     const activateSwitching = buf.getVI()
     const setRank = buf.remaining > 0 ? buf.getU8() : 0
 
-    // Algorithm 0 is fixed at the draft's six fields; a private knob wearing its
-    // id would be read as the next standard field by a conformant peer.
-    if (algorithmId === 0n) {
-      if (buf.remaining > 0) {
-        throw new ProtocolViolationError('SwitchingSetAssignment', 'excess bytes in SWITCHING_SET_ASSIGNMENT parameter')
-      }
-
-      return { switchingSetId, algorithmId, throughputThresholdKbps, setThroughputWeight, activateSwitching, setRank }
-    }
-
-    // The extension is the latency budget followed by the algorithm's own
-    // varints. A peer that predates it sends nothing here, which reads as no
-    // budget rather than a malformed assignment.
-    const subscriberBufferMs = buf.remaining > 0 ? buf.getVI() : undefined
-    const algorithmParams: bigint[] = []
-    while (buf.remaining > 0) algorithmParams.push(buf.getVI())
-
     return {
       switchingSetId,
-      algorithmId,
       throughputThresholdKbps,
       setThroughputWeight,
       activateSwitching,
       setRank,
-      ...(subscriberBufferMs !== undefined && { subscriberBufferMs }),
-      ...(algorithmParams.length > 0 && { algorithmParams }),
+      ...readAlgorithm(algorithmId, buf),
     }
   },
   (buf, v) => {
@@ -186,14 +169,7 @@ const switchingSetAssignment: Codec<SwitchingSetAssignment> = wrapped([
     buf.putVI(v.setThroughputWeight)
     buf.putVI(v.activateSwitching)
     buf.putU8(v.setRank)
-
-    // Algorithm 0 stays byte-identical to the draft, even if the caller
-    // attached extension fields.
-    if (v.algorithmId === 0n) return
-    if (v.subscriberBufferMs === undefined && (v.algorithmParams?.length ?? 0) === 0) return
-
-    buf.putVI(v.subscriberBufferMs ?? 0n)
-    for (const param of v.algorithmParams ?? []) buf.putVI(param)
+    writeAlgorithm(buf, v)
   },
 ])
 
@@ -299,6 +275,76 @@ export const setupOptions: Codec<SetupOptions> = kvps<SetupOptions>(
   { extensions: 'extensions' },
 )
 
+/**
+ * The algorithm's own fields after the draft's six, in the order the algorithm defines. A peer
+ * that predates the extension sends none of them, which reads as each option left out.
+ */
+function readAlgorithm(algorithmId: bigint, buf: BaseByteBuffer): SstsAlgorithm {
+  const fields: bigint[] = []
+  while (buf.remaining > 0) fields.push(buf.getVI())
+
+  const [subscriberBufferMs, rhoPct, uMin, uMax, retroactiveSupersede] = fields
+  const budget = subscriberBufferMs !== undefined && { subscriberBufferMs }
+
+  switch (algorithmId) {
+    case 0n:
+      // Fixed at the draft's six fields; a private knob wearing its id would
+      // be read as the next standard field by a conformant peer.
+      checkLength(algorithmId, fields, 0)
+      return { algorithmId: 0n }
+    case 0xff04n:
+      checkLength(algorithmId, fields, 5)
+      return {
+        algorithmId: 0xff04n,
+        ...budget,
+        ...(rhoPct !== undefined && { rhoPct }),
+        ...(uMin !== undefined && { uMin }),
+        ...(uMax !== undefined && { uMax }),
+        ...(retroactiveSupersede !== undefined && { retroactiveSupersede: retroactiveSupersede !== 0n }),
+      }
+    default:
+      throw new ProtocolViolationError('SwitchingSetAssignment', `unknown SSTS algorithm ${algorithmId}`)
+  }
+}
+
+function checkLength(algorithmId: bigint, fields: readonly bigint[], max: number): void {
+  if (fields.length > max) {
+    throw new ProtocolViolationError(
+      'SwitchingSetAssignment',
+      `algorithm ${algorithmId} takes at most ${max} fields after the draft's six, got ${fields.length}`,
+    )
+  }
+}
+
+/** The algorithm's own fields after the draft's six; algorithm 0 stays byte-identical to the draft. */
+function writeAlgorithm(buf: ByteBuffer, algorithm: SstsAlgorithm): void {
+  let params: (bigint | undefined)[]
+  switch (algorithm.algorithmId) {
+    case 0n:
+      return
+    case 0xff04n:
+      params = [
+        algorithm.rhoPct,
+        algorithm.uMin,
+        algorithm.uMax,
+        algorithm.retroactiveSupersede === undefined ? undefined : BigInt(algorithm.retroactiveSupersede),
+      ]
+      break
+  }
+
+  // The latency budget, then the options up to the last one set; nothing when none is
+  const sent = params.slice(0, params.findLastIndex((param) => param !== undefined) + 1)
+  if (algorithm.subscriberBufferMs === undefined && sent.length === 0) return
+
+  // 0 offers no latency budget, so the params can follow without one
+  buf.putVI(algorithm.subscriberBufferMs ?? 0n)
+  for (const param of sent) {
+    // The layout is positional: a gap would shift every later option
+    if (param === undefined) throw new TypeError('An SSTS algorithm option needs every option before it')
+    buf.putVI(param)
+  }
+}
+
 if (import.meta.vitest) {
   const { describe, it, expect } = import.meta.vitest
   const { ByteBuffer, FrozenByteBuffer } = await import('./common/byte_buffer')
@@ -349,63 +395,68 @@ if (import.meta.vitest) {
   describe('SWITCHING_SET_ASSIGNMENT', () => {
     const base = {
       switchingSetId: 7n,
-      algorithmId: 0xff04n,
       throughputThresholdKbps: 2500n,
       setThroughputWeight: 3n,
       activateSwitching: 2n,
       setRank: 1,
     }
 
-    const parameter = (value: Uint8Array) => {
+    const draftFields = (algorithmId: bigint) => {
+      const value = new ByteBuffer()
+      value.putVI(7n)
+      value.putVI(algorithmId)
+      value.putVI(2500n)
+      value.putVI(3n)
+      value.putVI(2n)
+      value.putU8(1)
+
+      return value
+    }
+
+    const parameter = (value: ByteBuffer) => {
       const buf = new ByteBuffer()
       buf.putVI(1)
       buf.putVI(0x41)
-      buf.putLengthPrefixedBytes(value)
+      buf.putLengthPrefixedBytes(value.toUint8Array())
 
       return buf.toUint8Array()
     }
 
-    it('writes the draft fields, then the budget and the algorithm varints, in order', () => {
-      const assignment = { ...base, subscriberBufferMs: 250n, algorithmParams: [25n, 2n, 0n] }
-      const value = new ByteBuffer()
-      value.putVI(7n)
-      value.putVI(0xff04n)
-      value.putVI(2500n)
-      value.putVI(3n)
-      value.putVI(2n)
-      value.putU8(1)
-      value.putVI(250n)
-      value.putVI(25n)
-      value.putVI(2n)
-      value.putVI(0n)
+    it('writes the draft fields, then the budget and the backpressure options, in order', () => {
+      const assignment: SwitchingSetAssignment = {
+        ...base,
+        algorithmId: 0xff04n,
+        subscriberBufferMs: 250n,
+        rhoPct: 25n,
+        uMin: 2n,
+        uMax: 0n,
+        retroactiveSupersede: true,
+      }
+      const value = draftFields(0xff04n)
+      for (const field of [250n, 25n, 2n, 0n, 1n]) value.putVI(field)
 
-      expect(encode({ switchingSetAssignment: assignment })).toEqual(parameter(value.toUint8Array()))
+      expect(encode({ switchingSetAssignment: assignment })).toEqual(parameter(value))
       expect(decode(encode({ switchingSetAssignment: assignment }))).toEqual({ switchingSetAssignment: assignment })
     })
 
     it('reads a non-default assignment that predates the extension', () => {
-      expect(decode(encode({ switchingSetAssignment: base }))).toEqual({ switchingSetAssignment: base })
+      const assignment: SwitchingSetAssignment = { ...base, algorithmId: 0xff04n }
+
+      expect(decode(encode({ switchingSetAssignment: assignment }))).toEqual({ switchingSetAssignment: assignment })
     })
 
-    it('keeps algorithm 0 byte-identical and ignores extension fields', () => {
-      const six = { ...base, algorithmId: 0n }
-      const asked = { ...six, subscriberBufferMs: 250n, algorithmParams: [25n] }
+    it('refuses a backpressure option without the ones before it', () => {
+      const assignment: SwitchingSetAssignment = { ...base, algorithmId: 0xff04n, uMax: 4n }
 
-      expect(encode({ switchingSetAssignment: asked })).toEqual(encode({ switchingSetAssignment: six }))
-      expect(decode(encode({ switchingSetAssignment: asked }))).toEqual({ switchingSetAssignment: six })
+      expect(() => encode({ switchingSetAssignment: assignment })).toThrow(TypeError)
     })
 
-    it('rejects extension bytes under algorithm 0', () => {
-      const value = new ByteBuffer()
-      value.putVI(7n)
-      value.putVI(0n)
-      value.putVI(2500n)
-      value.putVI(3n)
-      value.putVI(2n)
-      value.putU8(1)
-      value.putVI(250n)
+    it('rejects extension bytes under algorithm 0, and unknown algorithms', () => {
+      const extended = draftFields(0n)
+      extended.putVI(250n)
 
-      expect(() => decode(parameter(value.toUint8Array()))).toThrow(ProtocolViolationError)
+      expect(() => decode(parameter(extended))).toThrow(ProtocolViolationError)
+      expect(() => decode(parameter(draftFields(7n)))).toThrow(ProtocolViolationError)
     })
   })
 }

@@ -20,51 +20,43 @@
  * it, the catalog loads `SstsSource` for each media switching set.
  */
 
+import type { SstsAlgorithm } from '@/model/parameters'
 import { definePlugin } from '@/player/plugin'
 import { SSTS_ALGORITHMS, sstsAlgorithms } from './algorithms'
-import { sstsSource, type SstsAssignmentOptions } from './source'
+import { sstsSource } from './source'
 
 export { SstsSource } from './source'
-export type { SstsAssignmentOptions } from './source'
 export { SSTS_ALGORITHMS } from './algorithms'
 
 /** @public */
-export interface SstsConfig extends SstsAssignmentOptions {
-  /** Offered at setup, most preferred first; the source starts on the first negotiated one. Default `SSTS_ALGORITHMS`. */
-  algorithms?: readonly bigint[]
+export interface SstsConfig {
+  /**
+   * Offered at setup, most preferred first, each with its own options; the source starts on the
+   * first negotiated one. Default `SSTS_ALGORITHMS`.
+   */
+  algorithms?: readonly SstsAlgorithm[]
 }
 
 /** @public The SSTS plugin, for `opts.plugins`. */
 export const ssts = definePlugin({
   name: 'ssts',
-  init: ({ algorithms = SSTS_ALGORITHMS, subscriberBufferMs, algorithmParams }: SstsConfig = {}) => {
-    // Unknown ids are fine: only the relay knows what it runs
-    if (new Set(algorithms).size !== algorithms.length) throw new TypeError('SSTS algorithms must not repeat')
-    if (subscriberBufferMs !== undefined && subscriberBufferMs < 0n) {
-      throw new TypeError('SSTS subscriberBufferMs must not be negative')
-    }
-    if (algorithmParams?.some((param) => param < 0n)) {
-      throw new TypeError('SSTS algorithmParams must not be negative')
-    }
+  init: ({ algorithms = SSTS_ALGORITHMS }: SstsConfig = {}) => {
+    const ids = algorithms.map((a) => a.algorithmId)
+    if (new Set(ids).size !== ids.length) throw new TypeError('SSTS algorithms must not repeat')
 
-    return { algorithms, subscriberBufferMs, algorithmParams }
+    const negative = algorithms.find((a) => Object.values(a).some((v) => typeof v === 'bigint' && v < 0n))
+    if (negative) throw new TypeError(`SSTS algorithm ${negative.algorithmId} has a negative option`)
+
+    return { algorithms, ids }
   },
-  setup: ({ algorithms }, clientSetup) => {
+  setup: ({ ids }, clientSetup) => {
     // An empty list offers nothing, which prohibits SSTS (SSTS 3)
-    if (algorithms.length === 0) return false
-    clientSetup.sstsAlgorithms = [...algorithms]
+    if (ids.length === 0) return false
+    clientSetup.sstsAlgorithms = ids
     return true
   },
   negotiated: ({ algorithms }, serverSetup) => sstsAlgorithms(serverSetup, algorithms).length > 0,
-  features: ({ algorithms, subscriberBufferMs, algorithmParams }) => [
-    {
-      type: 'switch-source',
-      item: sstsSource(algorithms, {
-        ...(subscriberBufferMs !== undefined && { subscriberBufferMs }),
-        ...(algorithmParams !== undefined && { algorithmParams }),
-      }),
-    },
-  ],
+  features: ({ algorithms }) => [{ type: 'switch-source', item: sstsSource(algorithms) }],
 })
 
 if (import.meta.vitest) {
@@ -80,26 +72,32 @@ if (import.meta.vitest) {
     initPlugins([ssts(...config)]).map((p) => Object.keys(p.setupOptions).length)
 
   test('sstsAlgorithms: the common algorithms in our order', () => {
-    expect(sstsAlgorithms(setup([0xff01n, 7n, 0n]), SSTS_ALGORITHMS)).toEqual([0n, 0xff01n])
-    expect(sstsAlgorithms(setup([0xff01n, 7n, 0n]), [0xff01n, 0n])).toEqual([0xff01n, 0n])
+    const ids = (algorithms: SstsAlgorithm[]) => algorithms.map((a) => a.algorithmId)
+    const backpressure = { algorithmId: 0xff04n } as const
+
+    expect(ids(sstsAlgorithms(setup([0xff04n, 7n, 0n]), SSTS_ALGORITHMS))).toEqual([0n, 0xff04n])
+    expect(ids(sstsAlgorithms(setup([0xff04n, 7n, 0n]), [backpressure, { algorithmId: 0n }]))).toEqual([0xff04n, 0n])
     expect(sstsAlgorithms(setup([7n]), SSTS_ALGORITHMS)).toEqual([])
     expect(sstsAlgorithms(setup([]), SSTS_ALGORITHMS)).toEqual([])
     expect(sstsAlgorithms(setup(), SSTS_ALGORITHMS)).toEqual([])
   })
 
   test('ssts(): offers its algorithms, is active when the peer shares one, and an empty list drops it', () => {
-    expect([offered(), offered({ algorithms: [0xff02n] }), offered({ algorithms: [] })]).toEqual([[1], [1], []])
-    expect(() => ssts({ algorithms: [1n, 1n] })).not.toThrow() // checked per player, in init
-    expect(() => initPlugins([ssts({ algorithms: [1n, 1n] })])).toThrow(TypeError)
+    const backpressure = { algorithmId: 0xff04n } as const
 
-    const plugins = initPlugins([ssts({ algorithms: [0xff01n] })])
-    expect([activePlugins(plugins, setup([0xff01n])).length, activePlugins(plugins, setup([0n])).length]).toEqual([
+    expect([offered(), offered({ algorithms: [backpressure] }), offered({ algorithms: [] })]).toEqual([[1], [1], []])
+    expect(() => ssts({ algorithms: [backpressure, backpressure] })).not.toThrow() // checked per player, in init
+    expect(() =>
+      initPlugins([ssts({ algorithms: [backpressure, { algorithmId: 0xff04n, subscriberBufferMs: 1n }] })]),
+    ).toThrow(TypeError)
+
+    const plugins = initPlugins([ssts({ algorithms: [backpressure] })])
+    expect([activePlugins(plugins, setup([0xff04n])).length, activePlugins(plugins, setup([0n])).length]).toEqual([
       1, 0,
     ])
   })
 
-  test('ssts(): refuses a negative assignment extension', () => {
-    expect(() => initPlugins([ssts({ subscriberBufferMs: -1n })])).toThrow(TypeError)
-    expect(() => initPlugins([ssts({ algorithmParams: [-1n] })])).toThrow(TypeError)
+  test('ssts(): refuses a negative algorithm option', () => {
+    expect(() => initPlugins([ssts({ algorithms: [{ algorithmId: 0xff04n, rhoPct: -1n }] })])).toThrow(TypeError)
   })
 }

@@ -23,7 +23,7 @@
 
 import type { MOQtailClient } from '@/client/client'
 import type { SubscribeOptions } from '@/client/types'
-import type { SwitchingSetAssignment } from '@/model/parameters'
+import type { SstsAlgorithm, SwitchingSetAssignment } from '@/model/parameters'
 import { SourceElement, type BaseElement } from '@/player/element/base'
 import type { ElementContext } from '@/player/element/context'
 import { CapabilityCode, defineElement } from '@/player/element/define'
@@ -45,23 +45,13 @@ import { Forwarder, type Child } from './forward'
 /** The next switching set ID per client: players can share one, and equal IDs would merge their sets. */
 const nextSetId = new WeakMap<MOQtailClient, bigint>()
 
-/** @public The optional extension fields `ssts()` sends with every switching set assignment. */
-export interface SstsAssignmentOptions {
-  /** The subscriber's reorder buffer in ms; omitted leaves the extension off the wire. */
-  readonly subscriberBufferMs?: bigint
-  /** Algorithm-specific knobs, in wire order. */
-  readonly algorithmParams?: readonly bigint[]
-}
-
 /** @public The switching set source of the `ssts()` plugin. */
 export class SstsSource extends SourceElement implements MediaSourceElement {
   readonly options: SwitchingSetOptions
   readonly pad: Pad
   /** The negotiated algorithms (`sstsAlgorithms`), most preferred first, read at init. */
-  readonly algorithms: readonly bigint[]
-  readonly #subscriberBufferMs: bigint | undefined
-  readonly #algorithmParams: readonly bigint[] | undefined
-  #algorithm: bigint
+  readonly algorithms: readonly SstsAlgorithm[]
+  #algorithm: SstsAlgorithm
   readonly #children = new Map<string, Child>()
   #tracks: readonly CatalogTrack[]
   #selected: Set<string>
@@ -75,23 +65,16 @@ export class SstsSource extends SourceElement implements MediaSourceElement {
   #algorithmLock = Promise.resolve()
 
   /** `preferred` is the plugin's list, most preferred first; the source starts on the first negotiated one. */
-  constructor(
-    context: ElementContext,
-    options: SwitchingSetOptions,
-    preferred: readonly bigint[],
-    assignment: SstsAssignmentOptions = {},
-  ) {
+  constructor(context: ElementContext, options: SwitchingSetOptions, preferred: readonly SstsAlgorithm[]) {
     super(context)
     this.options = options
-    this.#subscriberBufferMs = assignment.subscriberBufferMs
-    this.#algorithmParams = assignment.algorithmParams
     const first = context.tracks[0]!
     this.#tracks = context.tracks
     this.#selected = new Set(context.tracks.map((t) => this.#id(t)))
 
     // The draft has no selection rule (SSTS 3): our preference order decides
     this.algorithms = sstsAlgorithms(context.client.serverSetup, preferred)
-    this.#algorithm = this.algorithms[0] ?? 0n
+    this.#algorithm = this.algorithms[0] ?? { algorithmId: 0n }
 
     // What the child emits, which isn't always the catalog's packaging: a LOCMAF child emits CMAF
     const packaging = options.child.capabilities
@@ -132,7 +115,7 @@ export class SstsSource extends SourceElement implements MediaSourceElement {
   }
 
   get algorithm(): bigint {
-    return this.#algorithm
+    return this.#algorithm.algorithmId
   }
 
   /**
@@ -240,7 +223,8 @@ export class SstsSource extends SourceElement implements MediaSourceElement {
    * With concurrent calls the latest wins and earlier ones reject with `ABORTED`.
    */
   async setAlgorithm(id: bigint): Promise<void> {
-    if (!this.algorithms.includes(id)) {
+    const algorithm = this.algorithms.find((a) => a.algorithmId === id)
+    if (!algorithm) {
       throw new PlayerError('UNSUPPORTED_SOURCE', `SSTS algorithm ${id} wasn't negotiated`, { element: 'ssts' })
     }
 
@@ -252,7 +236,7 @@ export class SstsSource extends SourceElement implements MediaSourceElement {
     try {
       await previous
       if (call !== this.#algorithmCalls) throw new PlayerError('ABORTED', 'A later setAlgorithm superseded this one')
-      if (id !== this.#algorithm) await this.#moveSetTo(id)
+      if (algorithm !== this.#algorithm) await this.#moveSetTo(algorithm)
     } finally {
       done.resolve()
     }
@@ -311,13 +295,11 @@ export class SstsSource extends SourceElement implements MediaSourceElement {
 
     return {
       switchingSetId: this.#setIdFor(this.context.client),
-      algorithmId: this.#algorithm,
       throughputThresholdKbps: kbps,
       setThroughputWeight: 1n,
       activateSwitching: activate,
       setRank: 0,
-      ...(this.#subscriberBufferMs !== undefined && { subscriberBufferMs: this.#subscriberBufferMs }),
-      ...(this.#algorithmParams !== undefined && { algorithmParams: this.#algorithmParams }),
+      ...this.#algorithm,
     }
   }
 
@@ -332,10 +314,10 @@ export class SstsSource extends SourceElement implements MediaSourceElement {
     return this.#setId.id
   }
 
-  /** Updates every subscription to algorithm `id`; one rejected update rolls the others back. */
-  async #moveSetTo(id: bigint): Promise<void> {
+  /** Updates every subscription to `algorithm`; one rejected update rolls the others back. */
+  async #moveSetTo(algorithm: SstsAlgorithm): Promise<void> {
     const before = this.#algorithm
-    this.#algorithm = id
+    this.#algorithm = algorithm
     const children = this.#subscribed()
 
     const results = await Promise.allSettled(children.map((c) => this.#update(c)))
@@ -405,7 +387,7 @@ export class SstsSource extends SourceElement implements MediaSourceElement {
  * for a set with `{ child }`, the definition the probe picked. Any media track is fine, since
  * nothing here is specific to a packaging. Pads carry their own capabilities, so it lists none.
  */
-export function sstsSource(algorithms: readonly bigint[], assignment: SstsAssignmentOptions = {}) {
+export function sstsSource(algorithms: readonly SstsAlgorithm[]) {
   return defineElement({
     type: 'source',
     name: 'ssts',
@@ -426,7 +408,7 @@ export function sstsSource(algorithms: readonly bigint[], assignment: SstsAssign
         throw new PlayerError('UNSUPPORTED_SOURCE', 'The session did not negotiate SSTS', { element: 'ssts' })
       }
 
-      const source = new SstsSource(context, options, algorithms, assignment)
+      const source = new SstsSource(context, options, algorithms)
       await source.start()
       return source
     },
@@ -453,25 +435,20 @@ if (import.meta.vitest) {
     options: {
       /** The server's; ours are `preferred`, default `SSTS_ALGORITHMS`. */
       algorithms?: bigint[]
-      preferred?: bigint[]
+      preferred?: SstsAlgorithm[]
       child?: typeof Cmaf
       catalog?: ReturnType<typeof fakeCatalog>
-      subscriberBufferMs?: bigint
-      algorithmParams?: readonly bigint[]
     } = {},
   ) {
     const client = new FakeClient()
-    client.serverSetup = { kind: 'setup', options: { sstsAlgorithms: options.algorithms ?? [0n, 0xff01n] } }
+    client.serverSetup = { kind: 'setup', options: { sstsAlgorithms: options.algorithms ?? [0n, 0xff04n] } }
 
     const { chain, failures } = testChain(
       () => [],
       () => client,
     )
 
-    const ssts = sstsSource(options.preferred ?? SSTS_ALGORITHMS, {
-      ...(options.subscriberBufferMs !== undefined && { subscriberBufferMs: options.subscriberBufferMs }),
-      ...(options.algorithmParams !== undefined && { algorithmParams: options.algorithmParams }),
-    })
+    const ssts = sstsSource(options.preferred ?? SSTS_ALGORITHMS)
     const sources: SstsSource[] = []
     let sink!: Sink
 
@@ -539,41 +516,35 @@ if (import.meta.vitest) {
     ]).toEqual([true, true, false, false, false])
   })
 
-  test('the configured budget and algorithm params reach every assignment', async () => {
-    const c = await sstsChain([[v('v1')]], {
-      algorithms: [0xff04n],
-      preferred: [0xff04n],
-      subscriberBufferMs: 400n,
-      algorithmParams: [25n, 2n, 0n],
-    })
+  test("the negotiated algorithm's options reach every assignment", async () => {
+    const backpressure = { algorithmId: 0xff04n, subscriberBufferMs: 400n, rhoPct: 25n, uMin: 2n } as const
+    const c = await sstsChain([[v('v1')]], { algorithms: [0xff04n], preferred: [{ algorithmId: 0n }, backpressure] })
 
-    expect(c.request('v1').options.parameters?.switchingSetAssignment).toMatchObject({
-      algorithmId: 0xff04n,
-      subscriberBufferMs: 400n,
-      algorithmParams: [25n, 2n, 0n],
-    })
+    expect(c.request('v1').options.parameters?.switchingSetAssignment).toMatchObject(backpressure)
   })
 
   test('every track subscribes into its set: negotiated algorithm, activate = set size, no FORWARD, IDs per client', async () => {
     const audio = cmafTrack('a1', { role: 'audio', bitrate: 128_000 })
-    const c = await sstsChain([[v('v1', 800_000), v('v2', 2_000_000)], [audio]], { algorithms: [7n, 0xff01n] })
+    const c = await sstsChain([[v('v1', 800_000), v('v2', 2_000_000)], [audio]], { algorithms: [7n, 0xff04n] })
 
     const subscribes = c.client.sent<SubscribeOptions>('subscribe')
     expect(subscribes.map((s) => [requested(s), s.forward, assigned(s)])).toEqual([
-      ['v1', undefined, 'set 0 alg 65281 kbps 800 activate 2'],
-      ['v2', undefined, 'set 0 alg 65281 kbps 2000 activate 2'],
-      ['a1', undefined, 'set 1 alg 65281 kbps 128 activate 1'],
+      ['v1', undefined, 'set 0 alg 65284 kbps 800 activate 2'],
+      ['v2', undefined, 'set 0 alg 65284 kbps 2000 activate 2'],
+      ['a1', undefined, 'set 1 alg 65284 kbps 128 activate 1'],
     ])
 
     expect(c.sources.map((s) => [s.algorithms, s.algorithm])).toEqual([
-      [[0xff01n], 0xff01n],
-      [[0xff01n], 0xff01n],
+      [[{ algorithmId: 0xff04n }], 0xff04n],
+      [[{ algorithmId: 0xff04n }], 0xff04n],
     ])
     expect(c.sources[1]!.pad.capabilities.map((cap) => cap.value)).toEqual(['cmaf', 'audio'])
 
     // The first of ours that the peer accepts
     expect((await sstsChain([[v('v1')]])).source.algorithm).toBe(0n)
-    expect((await sstsChain([[v('v1')]], { preferred: [0xff01n, 0n] })).source.algorithm).toBe(0xff01n)
+    expect(
+      (await sstsChain([[v('v1')]], { preferred: [{ algorithmId: 0xff04n }, { algorithmId: 0n }] })).source.algorithm,
+    ).toBe(0xff04n)
   })
 
   test('the arriving track writes its properties first and is the active one; one eos after every child', async () => {
@@ -675,16 +646,16 @@ if (import.meta.vitest) {
     const c = await sstsChain([[v('v1'), v('v2')]])
 
     await expect(c.source.setAlgorithm(7n)).rejects.toMatchObject({ code: 'UNSUPPORTED_SOURCE' })
-    await c.source.setAlgorithm(0xff01n)
+    await c.source.setAlgorithm(0xff04n)
 
     const updates = () =>
       c.client.sent<UpdateOptions>('subscribeUpdate').map((u) => `${u.subscriptionRequestId} ${assigned(u)}`)
-    expect(updates()).toEqual(['0 set 0 alg 65281 kbps 1000 activate 2', '1 set 0 alg 65281 kbps 1000 activate 2'])
+    expect(updates()).toEqual(['0 set 0 alg 65284 kbps 1000 activate 2', '1 set 0 alg 65284 kbps 1000 activate 2'])
 
     await c.source.selectRenditions([])
     await c.source.selectRenditions(['v1', 'v2'])
     await flush()
-    expect(assigned(c.client.sent<SubscribeOptions>('subscribe').at(-1)!)).toContain('alg 65281')
+    expect(assigned(c.client.sent<SubscribeOptions>('subscribe').at(-1)!)).toContain('alg 65284')
 
     c.client.calls.length = 0
     c.client.update = (args) => {
@@ -692,20 +663,20 @@ if (import.meta.vitest) {
     }
 
     await expect(c.source.setAlgorithm(0n)).rejects.toThrow('rejected')
-    expect(c.source.algorithm).toBe(0xff01n)
+    expect(c.source.algorithm).toBe(0xff04n)
     expect(updates()).toEqual([
       '2 set 0 alg 0 kbps 1000 activate 2',
       '3 set 0 alg 0 kbps 1000 activate 2',
-      '3 set 0 alg 65281 kbps 1000 activate 2',
+      '3 set 0 alg 65284 kbps 1000 activate 2',
     ])
 
     c.client.update = () => {}
     const first = c.source.setAlgorithm(0n)
-    const latest = c.source.setAlgorithm(0xff01n)
+    const latest = c.source.setAlgorithm(0xff04n)
 
     await expect(first).rejects.toMatchObject({ code: 'ABORTED' })
     await latest
-    expect(c.source.algorithm).toBe(0xff01n)
+    expect(c.source.algorithm).toBe(0xff04n)
   })
 
   test('a seek is answered once: routed at the live edge, a separate child behind it', async () => {

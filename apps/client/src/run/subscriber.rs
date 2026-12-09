@@ -498,16 +498,6 @@ async fn receive_datagrams(
 
           match Datagram::deserialize(&mut bytes_mut) {
             Ok(obj) => {
-              // Sanity check
-              if obj.group_id >= 10000 || obj.object_id >= 10000 {
-                error!(
-                  "Invalid datagram values: group={}, object={}",
-                  obj.group_id, obj.object_id
-                );
-                stats.record_parse_error();
-                continue;
-              }
-
               let location = Location::new(obj.group_id, obj.object_id);
               let (route, labels) = route_object(&router, None, obj.track_alias, &location);
               if route.owners.is_empty() && route.duplicates == 0 {

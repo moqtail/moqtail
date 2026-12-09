@@ -55,7 +55,7 @@ const SAMPLE: Duration = Duration::from_secs(1);
 const PROGRESS_EVERY: u64 = 5;
 
 /// Microseconds since the Unix epoch on this machine's clock.
-pub fn now_micros() -> u64 {
+fn now_micros() -> u64 {
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map(|d| d.as_micros() as u64)

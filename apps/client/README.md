@@ -127,7 +127,7 @@ In a terminal, perf shows a live view: subscribers, errors, received against exp
 
 When stdout is not a terminal, or with `--no-tui`, the run is static: the flags fix every setting.
 
-A session counts as **errored** when it logs a warning or an error, fails to connect, receives no objects for 5 seconds, or ends before perf stops it. The error rate is errored sessions over started ones. Sessions that end are replaced, so the load holds at the target. Gaps are counted on their own.
+A session counts as **errored** when it logs a warning or an error, fails to connect, receives no objects for 5 seconds (or three object intervals, if longer), or ends before perf stops it. The error rate is errored sessions over started ones. Sessions that end are replaced, so the load holds at the target. Gaps are counted on their own.
 
 Latency is the receive time minus the publisher's send time, so it is exact because the publishers and subscribers share this machine's clock.
 

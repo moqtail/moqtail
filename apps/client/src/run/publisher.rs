@@ -487,6 +487,14 @@ impl DataConfig {
   }
 }
 
+/// The groups, by index, whose IDs fall between `start` and `end`. Only those: a perf
+/// publisher's group count is unbounded.
+fn fetch_groups(config: &DataConfig, start: &Location, end: &Location) -> std::ops::Range<u64> {
+  let step = config.group_id_step.max(1);
+  let last = (end.group / step).saturating_add(1).min(config.group_count);
+  start.group.div_ceil(step)..last
+}
+
 /// Spaces Objects an interval apart from when the first was due, so the time spent
 /// sending each one does not slow the rate down.
 struct Pacer {
@@ -671,10 +679,7 @@ async fn send_fetch_objects(
 
   // Groups go out in the order the FETCH asked for; the Objects within each group
   // ascend either way.
-  // Only the groups the range can hold: a perf publisher's group count is unbounded.
-  let step = config.group_id_step.max(1);
-  let last = (end.group / step).saturating_add(1).min(config.group_count);
-  let mut groups: Vec<u64> = (start.group.div_ceil(step)..last).collect();
+  let mut groups: Vec<u64> = fetch_groups(config, start, end).collect();
   if fetch.group_order() == GroupOrder::Descending {
     groups.reverse();
   }
@@ -1177,7 +1182,7 @@ fn generate_payload(size: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-  use super::{Content, DataConfig, ObjectStatus, objects_to_send};
+  use super::{Content, DataConfig, ObjectStatus, fetch_groups, objects_to_send};
   use crate::cli::DeliveryMode;
   use moqtail::model::common::location::Location;
 
@@ -1234,6 +1239,15 @@ mod tests {
 
   fn loc(group: u64, object: u64) -> Location {
     Location::new(group, object)
+  }
+
+  #[test]
+  fn a_fetch_lists_only_the_groups_its_range_holds() {
+    // Group IDs 0, 3, 6 … 27: IDs 4 to 6 hold only group 2 (ID 6).
+    assert_eq!(fetch_groups(&config(0), &loc(4, 0), &loc(6, 0)), 2..3);
+    assert_eq!(fetch_groups(&config(0), &loc(0, 0), &loc(6, 0)), 0..3);
+    // A range past the last group stops at it.
+    assert_eq!(fetch_groups(&config(0), &loc(25, 0), &loc(100, 0)), 9..10);
   }
 
   #[test]

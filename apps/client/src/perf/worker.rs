@@ -39,8 +39,8 @@ const TICK: Duration = Duration::from_millis(100);
 /// sessions need not race the publishers' PUBLISH.
 const RENDEZVOUS_MS: u64 = 3_000;
 
-/// Seconds without an object after which a session counts as stalled. Longer than
-/// the rendezvous, so waiting for a publisher is not a stall.
+/// Seconds without an object after which a session counts as stalled, at least.
+/// Longer than the rendezvous, so waiting for a publisher is not a stall.
 const STALL_SECS: u64 = 5;
 
 /// Runs worker `index` of `workers` until the parent stops it or goes away.
@@ -210,7 +210,7 @@ async fn subscribe(
   let received = recorder.received.clone();
   let result = tokio::select! {
     result = subscriber::run(moq, subscribe_config(&args, track, recorder)) => result,
-    never = watch_for_stalls(&received) => match never {},
+    never = watch_for_stalls(&received, stall_secs(args.interval)) => match never {},
   };
   stats.ended.fetch_add(1, Ordering::Relaxed);
   connection.close(0u32, b"session ended");
@@ -221,8 +221,14 @@ async fn subscribe(
   }
 }
 
-/// Logs a warning each time `received` stops growing for `STALL_SECS`.
-async fn watch_for_stalls(received: &AtomicU64) -> Infallible {
+/// How long a stream objects come `interval_ms` apart can go quiet: three missed
+/// objects, and never less than `STALL_SECS`.
+fn stall_secs(interval_ms: u64) -> u64 {
+  STALL_SECS.max((3 * interval_ms).div_ceil(1000))
+}
+
+/// Logs a warning each time `received` stops growing for `stall` seconds.
+async fn watch_for_stalls(received: &AtomicU64, stall: u64) -> Infallible {
   let mut ticker = tokio::time::interval(Duration::from_secs(1));
   let mut last = received.load(Ordering::Relaxed);
   let mut quiet = 0;
@@ -231,8 +237,8 @@ async fn watch_for_stalls(received: &AtomicU64) -> Infallible {
     let now = received.load(Ordering::Relaxed);
     quiet = if now == last { quiet + 1 } else { 0 };
     last = now;
-    if quiet == STALL_SECS {
-      warn!("No objects for {STALL_SECS} s");
+    if quiet == stall {
+      warn!("No objects for {stall} s");
     }
   }
 }
@@ -275,6 +281,12 @@ fn subscribe_config(args: &PerfArgs, track: u64, recorder: Recorder) -> Subscrib
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_slow_stream_gets_a_longer_stall_limit() {
+    assert_eq!(stall_secs(33), STALL_SECS);
+    assert_eq!(stall_secs(6_000), 18);
+  }
 
   #[test]
   fn shares_split_the_total_and_add_up_to_it() {

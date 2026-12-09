@@ -138,6 +138,13 @@ cargo run --release --bin client -- perf --server moqt://localhost:4433 --no-cer
   --no-tui --duration 60 --report result.json
 ```
 
+The client also ships as the container image `ghcr.io/moqtail/client`, built for `linux/amd64`, with the same tags as the relay image. Use the host network so `localhost` reaches a relay on your machine:
+
+```
+docker run --rm -it --network host ghcr.io/moqtail/client:latest \
+  perf --server moqt://localhost:4433 --no-cert-validation --subscribers 1000
+```
+
 ## Examples
 
 Publish 50 groups of datagrams at 500ms intervals:

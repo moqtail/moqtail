@@ -206,7 +206,6 @@ function FeatureToggle({
   href,
   on,
   disabled = false,
-  beta = false,
   onChange,
 }: {
   label: string;
@@ -214,7 +213,6 @@ function FeatureToggle({
   href?: string;
   on: boolean;
   disabled?: boolean;
-  beta?: boolean;
   onChange: (on: boolean) => void;
 }) {
   return (
@@ -233,11 +231,6 @@ function FeatureToggle({
           className="h-3 w-3 cursor-pointer accent-blue-500 disabled:cursor-not-allowed"
         />
         {label}
-        {beta && (
-          <span className="rounded border border-amber-500/30 bg-amber-500/15 px-1 pt-0.5 pb-px font-mono text-[10px] leading-none text-amber-300">
-            beta
-          </span>
-        )}
       </label>
       {href && (
         <a
@@ -466,10 +459,9 @@ export function Sidebar({
                   onChange={on => onFeatureChange('switchFrom', on)}
                 />
                 <FeatureToggle
-                  label="Use Canvas"
-                  beta
-                  on={features.canvas}
-                  onChange={on => onFeatureChange('canvas', on)}
+                  label="Prefer LOC"
+                  on={features.preferLoc}
+                  onChange={on => onFeatureChange('preferLoc', on)}
                 />
               </div>
             </Field>

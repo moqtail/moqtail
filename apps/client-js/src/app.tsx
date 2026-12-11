@@ -25,14 +25,20 @@ import {
   type CatalogElement,
   type MOQtailPlayer,
 } from 'moqtail/player';
-import type { MOQtailVideoElement } from 'moqtail/player/component';
 import { Publisher } from '@/lib/publisher';
 import presets from '@/presets.json';
-import type { Track, Status, SourceState, SourceKind, PublishStatus, Features } from '@/types';
+import type {
+  Track,
+  Status,
+  SourceState,
+  SourceKind,
+  PublishStatus,
+  Features,
+  Media,
+} from '@/types';
 import { Header } from '@/components/Header';
 import { Sidebar } from '@/components/Sidebar';
 import { VideoPlayer } from '@/components/VideoPlayer';
-import { CanvasPlayer } from '@/components/CanvasPlayer';
 import { LocalPreview } from '@/components/LocalPreview';
 import { Advanced } from '@/components/Advanced';
 import { followData } from '@/lib/data';
@@ -128,14 +134,15 @@ export function App() {
   const [features, setFeatures] = useState<Features>(() => ({
     ssts: false,
     switchFrom: supportsSwitchFrom(relayUrl),
-    canvas: false,
+    preferLoc: true,
   }));
-  /** Bumped by a feature toggle while playing, to reconnect with the new features. */
+  /** Bumped to connect once the element to connect on is mounted. */
   const [reload, setReload] = useState(0);
+  /** `<moqtail-canvas>` failed on this source, so `<moqtail-video>` plays it. */
+  const [fellBack, setFellBack] = useState(false);
+  const canvas = features.preferLoc && !fellBack;
 
-  const videoRef = useRef<MOQtailVideoElement | null>(null);
-  /** What `CanvasPlayer` plays, with the canvas feature on. */
-  const [canvasSrc, setCanvasSrc] = useState<string>();
+  const videoRef = useRef<Media | null>(null);
 
   // Tab state
   const [tab, setTab] = useState<Tab>('watch');
@@ -182,17 +189,36 @@ export function App() {
     } catch {}
   }, []);
 
-  // A player that can't start (a bad URL, an unreachable relay) is reported here
+  // A player that can't start (a bad URL, an unreachable relay) is reported here. A canvas that
+  // can't start, such as on a stream without LOC, connects again on the video; one that played reports.
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
+    const abort = new AbortController();
+    const { signal } = abort;
+    let played = false;
+    for (const type of ['loadstart', 'canplay']) {
+      const listener = () => {
+        played = type === 'canplay';
+      };
+      video.addEventListener(type, listener, { signal });
+    }
     const onError = () => {
+      if (canvas && !played) {
+        logger.info(
+          'app',
+          `<moqtail-canvas> failed (${video.error?.message}), trying <moqtail-video>`,
+        );
+        setFellBack(true);
+        setReload(n => n + 1);
+        return;
+      }
       setError(video.error?.message ?? 'Playback failed');
       setStatus('error');
     };
-    video.addEventListener('error', onError);
-    return () => video.removeEventListener('error', onError);
-  }, [tab]);
+    video.addEventListener('error', onError, { signal });
+    return () => abort.abort();
+  }, [tab, canvas]);
 
   // The tracks objects arrive on, so a ladder's shorter GoPs show while they deliver
   const tracksRef = useRef(tracks);
@@ -281,11 +307,6 @@ export function App() {
     resetPlayback('connecting');
     const url = catalogUrl(relayUrl, namespace);
     logger.info('app', `connect: ${url}`);
-    setCanvasSrc(features.canvas ? url : undefined);
-    if (features.canvas) {
-      video.source = null;
-      return;
-    }
     const previous = video.player;
     video.source = {
       src: url,
@@ -304,6 +325,12 @@ export function App() {
     if (reload > 0) handleConnect();
   }, [reload]);
 
+  /** Connects, on the canvas first when LOC is preferred. */
+  const connect = useCallback(() => {
+    setFellBack(false);
+    setReload(n => n + 1);
+  }, []);
+
   const handleRelayUrlChange = useCallback((url: string) => {
     setRelayUrl(url);
     setFeatures(f => ({ ...f, switchFrom: supportsSwitchFrom(url) }));
@@ -312,22 +339,15 @@ export function App() {
   const handleFeatureChange = useCallback(
     (feature: keyof Features, on: boolean) => {
       setFeatures(f => ({ ...f, [feature]: on }));
-      const playing = Boolean(videoRef.current?.src) || canvasSrc !== undefined;
-      if (playing) setReload(n => n + 1);
+      if (videoRef.current?.src) connect();
     },
-    [canvasSrc],
+    [connect],
   );
 
   const disposePlayer = useCallback(() => {
     if (videoRef.current) videoRef.current.source = null;
-    setCanvasSrc(undefined);
     resetPlayback('idle');
   }, [resetPlayback]);
-
-  const handleCanvasError = useCallback((message: string) => {
-    setError(message);
-    setStatus('error');
-  }, []);
 
   const handleSourceToggle = useCallback(async (kind: SourceKind, enabled: boolean) => {
     if (enabled) {
@@ -446,7 +466,7 @@ export function App() {
           status={status}
           tracks={tracks}
           activeTracks={activeTracks}
-          onConnect={handleConnect}
+          onConnect={connect}
           error={error}
           features={features}
           onFeatureChange={handleFeatureChange}
@@ -474,17 +494,7 @@ export function App() {
         {/* Main area */}
         {tab === 'watch' ? (
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <VideoPlayer ref={videoRef} status={status}>
-              {features.canvas && (
-                <CanvasPlayer
-                  src={canvasSrc}
-                  session={session}
-                  features={features}
-                  onPlayer={followPlayer}
-                  onError={handleCanvasError}
-                />
-              )}
-            </VideoPlayer>
+            <VideoPlayer ref={videoRef} status={status} canvas={canvas} />
             {advanced && (
               <Advanced videoRef={videoRef} player={player} catalog={catalog} session={session} />
             )}

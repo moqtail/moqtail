@@ -20,11 +20,13 @@ import { PROCESSOR_NAME, PROCESSOR_SOURCE, type ProcessorOptions } from './workl
 export interface AudioOutput {
   context: AudioContext
   node: AudioWorkletNode
+  gain: GainNode
 }
 
 /**
  * A suspended context at the media's sample rate, so samples map one to one to media time at
- * rate 1, and the playout processor, waiting for `preroll` media seconds, connected to its output.
+ * rate 1, and the playout processor, waiting for `preroll` media seconds, connected to its output
+ * through a gain.
  * shortcut: keeps the first chunk's sample rate and channel count, rebuild it if a switch changes them
  */
 export async function createAudioOutput(
@@ -53,7 +55,7 @@ export async function createAudioOutput(
     processorOptions: { preroll } satisfies ProcessorOptions['processorOptions'],
   })
 
-  // shortcut: no volume or mute, a GainNode goes here once asked
-  node.connect(context.destination)
-  return { context, node }
+  const gain = new GainNode(context)
+  node.connect(gain).connect(context.destination)
+  return { context, node, gain }
 }

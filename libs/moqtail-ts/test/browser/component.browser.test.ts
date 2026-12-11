@@ -22,15 +22,17 @@
 import { getMediaElement } from '@videojs/media/dom'
 import type { VideoRendition } from '@videojs/media/media-tracks'
 import { afterEach, beforeAll } from 'vitest'
+import { userEvent } from 'vitest/browser'
 import { abr, MlAbrController } from '@moqtail/plugin-abr'
 import { ssts, SstsSource, type MOQtailPlayerOptions } from '@/player'
 import { CatalogElement } from '@/player/elements/catalog/element'
 import { LiveBufferController } from '@/player/plugins/buffer/live'
-import { MOQtailVideoElement, defineMOQtailVideo } from '@/player/component'
-import { ch07, ch07_vod, describe, expect, test, warmUp } from './harness/test'
+import { MOQtailCanvasElement, MOQtailVideoElement, defineMOQtailElements } from '@/player/component'
+import { ch07, ch07_vod, describe, expect, test, testsrc, warmUp } from './harness/test'
+import { playerOptions } from './harness/thread'
 
 const TIMEOUT = 20_000
-const elements: MOQtailVideoElement[] = []
+const elements: (MOQtailVideoElement | MOQtailCanvasElement)[] = []
 // Created before the element is defined, with its source already set
 const early = document.createElement('moqtail-video') as MOQtailVideoElement
 const earlySource = { engine: { moqtail: { catalogTimeoutMs: 5000 } } }
@@ -40,6 +42,17 @@ early.source = earlySource
 function create(attributes: Record<string, string> = {}, config?: MOQtailPlayerOptions): MOQtailVideoElement {
   const el = document.createElement('moqtail-video') as MOQtailVideoElement
   if (config) el.source = { engine: { moqtail: config } }
+  el.muted = true
+  for (const [name, value] of Object.entries(attributes)) el.setAttribute(name, value)
+  document.body.append(el)
+  elements.push(el)
+  return el
+}
+
+/** A muted `<moqtail-canvas>` in the page, with the test worker, and `attributes` set before it's connected. */
+function createCanvas(attributes: Record<string, string> = {}): MOQtailCanvasElement {
+  const el = document.createElement('moqtail-canvas') as MOQtailCanvasElement
+  el.source = { engine: { moqtail: playerOptions() } }
   el.muted = true
   for (const [name, value] of Object.entries(attributes)) el.setAttribute(name, value)
   document.body.append(el)
@@ -62,6 +75,8 @@ async function until(condition: () => boolean, what: string): Promise<void> {
   }
 }
 
+beforeAll(() => defineMOQtailElements())
+
 afterEach(() => {
   for (const el of elements.splice(0)) {
     el.removeAttribute('src')
@@ -71,13 +86,15 @@ afterEach(() => {
 
 describe('component', () => {
   warmUp(ch07)
-  beforeAll(() => defineMOQtailVideo())
 
-  test('defineMOQtailVideo registers once, and upgrades an element whose source was set before', () => {
+  test('defineMOQtailElements registers once, and upgrades an element whose source was set before', () => {
     // `customElements.define` throws for a taken name: a second call must not
-    expect(() => defineMOQtailVideo()).not.toThrow()
+    expect(() => defineMOQtailElements()).not.toThrow()
     customElements.upgrade(early)
-    expect(customElements.get('moqtail-video')).toBe(MOQtailVideoElement)
+    expect([customElements.get('moqtail-video'), customElements.get('moqtail-canvas')]).toEqual([
+      MOQtailVideoElement,
+      MOQtailCanvasElement,
+    ])
     expect(early).toBeInstanceOf(MOQtailVideoElement)
     expect(early.source).toBe(earlySource)
   })
@@ -320,5 +337,68 @@ describe('component', () => {
     await error
     expect(el.error?.code).toBe(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED)
     expect(el.player).toBeUndefined()
+  })
+})
+
+describe('canvas component', () => {
+  warmUp(testsrc)
+  beforeAll(async () => {
+    // The page's user activation lets the AudioContext run
+    const button = document.createElement('button')
+    button.textContent = 'activate'
+    document.body.append(button)
+    await userEvent.click(button)
+    button.remove()
+  })
+
+  test('<moqtail-canvas> plays live LOC, its state and events from the playout sink', async () => {
+    const el = createCanvas()
+    const events: string[] = []
+    for (const type of ['loadstart', 'loadedmetadata', 'canplay', 'play', 'playing']) {
+      el.addEventListener(type, () => events.push(type))
+    }
+    el.src = testsrc.uri()
+    const playing = next(el, 'playing')
+    await el.play()
+    await playing
+    expect(events).toEqual(['loadstart', 'loadedmetadata', 'canplay', 'play', 'playing'])
+    expect(el.paused).toBe(false)
+
+    await next(el, 'timeupdate')
+    const time = el.currentTime
+    await until(() => el.currentTime > time + 0.5, 'the clock runs')
+    expect([el.readyState, el.streamType, el.duration, el.targetLiveWindow, el.seekable.length]).toEqual([
+      HTMLMediaElement.HAVE_ENOUGH_DATA,
+      'live',
+      Infinity,
+      0,
+      0,
+    ])
+    expect(el.buffered.length).toBe(1)
+
+    const paused = next(el, 'pause')
+    el.pause()
+    await paused
+    expect(el.paused).toBe(true)
+  })
+
+  test('each load draws on a fresh canvas that keeps the settings; volume and muted last across players', async () => {
+    const el = createCanvas({ preload: 'auto' })
+    const volumechange = next(el, 'volumechange')
+    el.volume = 0.5
+    await volumechange
+    expect(() => (el.volume = 2)).toThrow(DOMException)
+
+    el.src = testsrc.uri()
+    await next(el, 'canplay')
+    const first = el.shadowRoot!.querySelector('canvas')!
+    el.autoplay = true
+    el.src = testsrc.uri('x=1')
+    await next(el, 'playing')
+
+    const second = el.shadowRoot!.querySelector('canvas')!
+    expect(second).not.toBe(first)
+    expect([first.isConnected, second.getAttribute('part')]).toEqual([false, 'canvas'])
+    expect([el.autoplay, el.preload, el.volume, el.muted]).toEqual([true, 'auto', 0.5, true])
   })
 })

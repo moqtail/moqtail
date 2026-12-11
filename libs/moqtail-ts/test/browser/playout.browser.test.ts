@@ -101,12 +101,19 @@ describe('playout', () => {
     feed.stop()
   })
 
-  test('the rate speeds up the clock and video with it; seeks go forward only', async () => {
+  test('the rate speeds up the clock and video with it; seeks go forward only; play, ratechange and the volume', async () => {
     const s = await open()
     const feed = live(s, { lead: 1.5 })
+    const played = count(s.sink, 'play')
     await s.sink.play()
+    expect(played()).toBe(1)
     await until(() => s.sink.currentTime > s.base + 0.2, 'the audio clock runs')
+    const ratechanges = count(s.sink, 'ratechange')
     s.sink.setPlaybackRate(1.1)
+    s.sink.setPlaybackRate(1.1)
+    expect(ratechanges()).toBe(1)
+    s.sink.setVolume(0)
+    expect(() => s.sink.setVolume(1.5)).toThrow(TypeError)
     const drawn = spyDraws(s.sink)
     const [time, wall] = [s.sink.currentTime, performance.now()]
     await new Promise((resolve) => setTimeout(resolve, 1000))

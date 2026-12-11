@@ -26,7 +26,7 @@ What the app loads before it runs, with the client and everything the import nee
   </tbody>
 </table>
 
-`defineMOQtailVideo` includes the `liveBuffer()` plugin and `abr()` from `@moqtail/plugin-abr`, which `<moqtail-video>` installs.
+`defineMOQtailElements` includes the `liveBuffer()` plugin and `abr()` from `@moqtail/plugin-abr`, which the elements install.
 
 ## Loaded on first use
 

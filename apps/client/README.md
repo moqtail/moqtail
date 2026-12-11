@@ -1,14 +1,17 @@
 # MOQtail Test Client
 
-A unified test client for the MOQtail relay, supporting publish, subscribe, and fetch operations over MoQ Transport. Supports both subgroup (unidirectional streams) and datagram object forwarding preferences.
+A unified test client for the MOQtail relay, supporting publish, subscribe, and fetch operations over MoQ Transport. Supports both subgroup (unidirectional streams) and datagram object forwarding preferences. It also load tests a relay: see [Perf](#perf).
 
 ## Usage
 
 ```
-cargo run --bin client -- --command <COMMAND> [OPTIONS]
+cargo run --bin client -- run <COMMAND> [OPTIONS]
+cargo run --bin client -- perf [OPTIONS]
 ```
 
 ## Commands
+
+`run` takes one of these commands:
 
 | Command               | Description                                        |
 | --------------------- | -------------------------------------------------- |
@@ -23,7 +26,6 @@ cargo run --bin client -- --command <COMMAND> [OPTIONS]
 
 | Option                 | Short | Default                 | Description                                     |
 | ---------------------- | ----- | ----------------------- | ----------------------------------------------- |
-| `--command`            | `-c`  | _(required)_            | Command to run                                  |
 | `--server`             | `-s`  | `moqt://127.0.0.1:4433` | Server address as a `moqt://` URI               |
 | `--transport`          |       | `web-transport`         | Session transport (`web-transport` or `quic`)   |
 | `--namespace`          | `-n`  | `moqtail`               | Track namespace                                 |
@@ -41,6 +43,7 @@ cargo run --bin client -- --command <COMMAND> [OPTIONS]
 | `--object-id-step`      |       | `1`        | Stride between object IDs (`2` → 0, 2, 4 …); sets Prior Object ID Gap                                        |
 | `--group-id-step`       |       | `1`        | Stride between group IDs (`2` → 0, 2, 4 …); sets Prior Group ID Gap                                          |
 | `--payload-size`        |       | `1200`     | Payload size in bytes                                                                                        |
+| `--keyframe-size`       |       | _(none)_   | Payload size of each group's first Object, like a video keyframe (default `--payload-size`)                  |
 | `--track-alias`         |       | _(random)_ | Track alias (random if not specified)                                                                        |
 | `--publisher-priority`  |       | `128`      | Publisher priority 0 (highest) – 255 (lowest)                                                                |
 | `--subgroups-per-group` |       | `1`        | Split each group over N subgroups, Object _i_ going to subgroup _i_ mod N, each on its own stream            |
@@ -89,30 +92,83 @@ The range is sent as an `absolute-range` Location Filter.
 | `--end-object`   | `3`     | Last object ID of the end group, inclusive           |
 | `--cancel-after` | `0`     | Cancel the fetch after receiving N objects (0 = off) |
 
+## Perf
+
+`perf` load tests a relay you started. It publishes timestamped objects on the tracks `perf-0` … `perf-{N-1}` from this process, and forks worker processes that hold the subscriber sessions, so no single process limit caps the load. Each subscriber takes track _i_ mod N. Workers report through shared memory.
+
+| Option                 | Short | Default                 | Description                                                         |
+| ---------------------- | ----- | ----------------------- | ------------------------------------------------------------------- |
+| `--server`             | `-s`  | `moqt://127.0.0.1:4433` | Server address as a `moqt://` URI                                   |
+| `--transport`          |       | `web-transport`         | Session transport (`web-transport` or `quic`)                       |
+| `--no-cert-validation` |       | `false`                 | Skip certificate validation                                         |
+| `--namespace`          | `-n`  | `moqtail`               | Namespace of the perf tracks                                        |
+| `--publishers`         |       | `1`                     | Publishers, one track each                                          |
+| `--subscribers`        |       | `100`                   | Subscriber sessions to hold                                         |
+| `--ramp`               |       | `50`                    | Sessions started per second, replacements included (0 = no limit)   |
+| `--bitrate`            |       | `2000`                  | Bitrate of each track in kbps                                       |
+| `--interval`           | `-i`  | `33`                    | Interval between objects in milliseconds                            |
+| `--objects-per-group`  |       | `30`                    | Number of objects per group                                         |
+| `--delivery-mode`      |       | `subgroup`              | Object delivery mode (`subgroup` or `datagram`)                     |
+| `--workers`            |       | _(CPU count)_           | Worker processes                                                    |
+| `--duration`           | `-d`  | `0`                     | Seconds to run (0 = until you quit)                                 |
+| `--report`             |       | _(none)_                | Write the run's summary as JSON to this file                        |
+| `--no-tui`             |       | `false`                 | Static run: no UI, progress on stderr every 5 s, summary at the end |
+| `--log-file`           |       | _(temp folder)_         | File every perf process logs to; `RUST_LOG` sets the level (`warn`) |
+
+In a terminal, perf shows a live view: subscribers, errors, received against expected throughput, gaps, and latency over the last second, and plots active subscribers against the target and received Mbps against the expected rate over the last 5 minutes. Keys change the run while it goes:
+
+| Key             | Action                   |
+| --------------- | ------------------------ |
+| `↑` / `↓`       | Subscribers ±10          |
+| `PgUp` / `PgDn` | Subscribers ±100         |
+| `→` / `←`       | Ramp ±10                 |
+| `]` / `[`       | Bitrate ×1.25 / ÷1.25    |
+| `q`             | Quit and print a summary |
+
+When stdout is not a terminal, or with `--no-tui`, the run is static: the flags fix every setting.
+
+A session counts as **errored** when it logs a warning or an error, fails to connect, receives no objects for 5 seconds (or three object intervals, if longer), or ends before perf stops it. The error rate is errored sessions over started ones. Sessions that end are replaced, so the load holds at the target. Gaps are counted on their own.
+
+Latency is the receive time minus the publisher's send time, so it is exact because the publishers and subscribers share this machine's clock.
+
+```
+cargo run --release --bin client -- perf --server moqt://localhost:4433 --no-cert-validation \
+  --subscribers 1000 --ramp 100 --bitrate 3000
+cargo run --release --bin client -- perf --server moqt://localhost:4433 --no-cert-validation \
+  --no-tui --duration 60 --report result.json
+```
+
+The client also ships as the container image `ghcr.io/moqtail/client`, built for `linux/amd64`, with the same tags as the relay image. Use the host network so `localhost` reaches a relay on your machine:
+
+```
+docker run --rm -it --network host ghcr.io/moqtail/client:latest \
+  perf --server moqt://localhost:4433 --no-cert-validation --subscribers 1000
+```
+
 ## Examples
 
 Publish 50 groups of datagrams at 500ms intervals:
 
 ```
-cargo run --bin client -- -c publish --delivery-mode datagram --group-count 50 --interval 500
+cargo run --bin client -- run publish --delivery-mode datagram --group-count 50 --interval 500
 ```
 
 Subscribe to datagrams for 30 seconds:
 
 ```
-cargo run --bin client -- -c subscribe --delivery-mode datagram --duration 30
+cargo run --bin client -- run subscribe --delivery-mode datagram --duration 30
 ```
 
 Subscribe to subgroup streams indefinitely:
 
 ```
-cargo run --bin client -- -c subscribe
+cargo run --bin client -- run subscribe
 ```
 
 Fetch objects from groups 0-10:
 
 ```
-cargo run --bin client -- -c fetch --start-group 0 --end-group 10
+cargo run --bin client -- run fetch --start-group 0 --end-group 10
 ```
 
 Publish a track with gaps in the object IDs (0, 2, 4 …), then FETCH it — the
@@ -121,8 +177,8 @@ signal non-existent objects. Each skipped object also carries the Prior Object
 ID Gap property (draft 12.9), which the fetcher logs as `[prior_object_gap=N]`:
 
 ```
-cargo run --bin client -- -c publish --object-id-step 2 --objects-per-group 3
-cargo run --bin client -- -c fetch --start-group 0 --end-group 3
+cargo run --bin client -- run publish --object-id-step 2 --objects-per-group 3
+cargo run --bin client -- run fetch --start-group 0 --end-group 3
 ```
 
 Group-ID gaps work the same way via `--group-id-step`, setting the Prior Group
@@ -131,14 +187,14 @@ relay with `max_upstream_fetch_gaps: 0` in its config so it serves only the cach
 instead of trying to fetch the (non-existent) missing groups upstream:
 
 ```
-cargo run --bin client -- -c publish --group-id-step 2 --objects-per-group 2
-cargo run --bin client -- -c fetch --start-group 0 --end-group 7
+cargo run --bin client -- run publish --group-id-step 2 --objects-per-group 2
+cargo run --bin client -- run fetch --start-group 0 --end-group 7
 ```
 
 Subscribe from the next group, rather than mid-group from the next object:
 
 ```
-cargo run --bin client -- -c subscribe --filter relative-start --filter-start-group 0
+cargo run --bin client -- run subscribe --filter relative-start --filter-start-group 0
 ```
 
 Subscribe from the next object and fill the current group from its start. The
@@ -147,7 +203,7 @@ by the SUBSCRIBE), so the subscriber has the whole group without waiting for the
 next one:
 
 ```
-cargo run --bin client -- -c subscribe --fill-start-group 1
+cargo run --bin client -- run subscribe --fill-start-group 1
 ```
 
 Subscribe to groups 10 through 12 only, filling whatever of them is already
@@ -155,7 +211,7 @@ published (a filter with an end stops delivery there, but the subscription stays
 open):
 
 ```
-cargo run --bin client -- -c subscribe --filter absolute-start-group-end \
+cargo run --bin client -- run subscribe --filter absolute-start-group-end \
   --filter-start-group 10 --end-group-delta 2 --fill
 ```
 
@@ -165,8 +221,8 @@ one `demo2` starts at. `--switch-start-group` picks that group, so the two meet
 on a group boundary:
 
 ```
-cargo run --bin client -- -c subscribe -T demo --switch-after 5 --switch-track demo2
-cargo run --bin client -- -c subscribe -T demo --switch-after 5 --switch-track demo2 \
+cargo run --bin client -- run subscribe -T demo --switch-after 5 --switch-track demo2
+cargo run --bin client -- run subscribe -T demo --switch-after 5 --switch-track demo2 \
   --switch-mode soft --switch-start-group 40 --switch-publish-done
 ```
 
@@ -174,7 +230,7 @@ Subscribe with Forward State 0 (no objects), then flip it to 1 after 3 seconds �
 the relay reopens the subgroup and delivery resumes:
 
 ```
-cargo run --bin client -- -c subscribe --forward false --update-forward-after 3 --duration 8
+cargo run --bin client -- run subscribe --forward false --update-forward-after 3 --duration 8
 ```
 
 Discover the namespaces under a prefix (SUBSCRIBE_NAMESPACE). The relay answers
@@ -183,7 +239,7 @@ prefix and for each one announced later, and a `NAMESPACE_DONE` when one is
 withdrawn:
 
 ```
-cargo run --bin client -- -c subscribe-namespace -n test/ns --duration 5
+cargo run --bin client -- run subscribe-namespace -n test/ns --duration 5
 ```
 
 Subscribe to every track under a namespace prefix (SUBSCRIBE_TRACKS). The relay
@@ -193,7 +249,7 @@ client accepts, then receives and counts that track's objects — and sends
 `max_publish_streams: N` in its config to cap it):
 
 ```
-cargo run --bin client -- -c subscribe-tracks -n test/ns --duration 5
+cargo run --bin client -- run subscribe-tracks -n test/ns --duration 5
 ```
 
 To join each pushed track partway, give `--filter` (stated in its `PUBLISH` as
@@ -203,7 +259,7 @@ track at its current group and fills that group in; `--forward false` pushes the
 tracks paused, with no fill:
 
 ```
-cargo run --bin client -- -c subscribe-tracks -n test/ns --filter relative-start --filter-start-group 1 --fill --duration 5
+cargo run --bin client -- run subscribe-tracks -n test/ns --filter relative-start --filter-start-group 1 --fill --duration 5
 ```
 
 Both prefix subscriptions live for exactly as long as their request stream, so
@@ -217,25 +273,25 @@ a prefix. The kinds keep separate spaces, so a `SUBSCRIBE_TRACKS` and a
 `SUBSCRIBE_NAMESPACE` both succeed:
 
 ```
-cargo run --bin client -- -c subscribe-tracks -n test/ns --overlap namespace --duration 5
+cargo run --bin client -- run subscribe-tracks -n test/ns --overlap namespace --duration 5
 ```
 
 while a second subscription of the same kind is refused with `PREFIX_OVERLAP`:
 
 ```
-cargo run --bin client -- -c subscribe-tracks -n test/ns --overlap tracks --duration 5
+cargo run --bin client -- run subscribe-tracks -n test/ns --overlap tracks --duration 5
 ```
 
 Connect to a remote server with certificate validation disabled:
 
 ```
-cargo run --bin client -- -c publish --server moqt://relay.example.com:4433 --no-cert-validation
+cargo run --bin client -- run publish --server moqt://relay.example.com:4433 --no-cert-validation
 ```
 
 Connect over raw QUIC instead of WebTransport:
 
 ```
-cargo run --bin client -- -c subscribe --server moqt://relay.example.com:4433 --transport quic
+cargo run --bin client -- run subscribe --server moqt://relay.example.com:4433 --transport quic
 ```
 
 ## Range Filters
@@ -268,34 +324,34 @@ Publish a track with something to filter on: two subgroups per group at prioriti
 and 200, the Object ID mod 3 as Object Property `0x3c`, and Track Property `0x3c=1`:
 
 ```
-cargo run --bin client -- -c publish -T rf --subgroups-per-group 2 --priorities 10,200 \
+cargo run --bin client -- run publish -T rf --subgroups-per-group 2 --priorities 10,200 \
   --object-property 0x3c=mod:3 --track-property 0x3c=1 --interval 100
 ```
 
 Ask for objects 0–1 of each group, or anything in subgroup 1 at high priority:
 
 ```
-cargo run --bin client -- -c subscribe -T rf --range-filter object:0:0-1 \
+cargo run --bin client -- run subscribe -T rf --range-filter object:0:0-1 \
   --range-filter subgroup:1:1 --range-filter priority:1:0-63 --duration 10
 ```
 
 Ask for Object Property `0x3c` in 0–1, then drop the filter after five seconds:
 
 ```
-cargo run --bin client -- -c subscribe -T rf --range-filter object-property:0:0x3c:0-1 \
+cargo run --bin client -- run subscribe -T rf --range-filter object-property:0:0x3c:0-1 \
   --update-filters-after 5 --update-range-filter object-property:clear --duration 10
 ```
 
 Only tracks whose Track Property `0x3c` is 2 (the track above should not be pushed):
 
 ```
-cargo run --bin client -- -c subscribe-tracks -n moqtail --range-filter track-property:0:0x3c:2 --duration 10
+cargo run --bin client -- run subscribe-tracks -n moqtail --range-filter track-property:0:0x3c:2 --duration 10
 ```
 
 Fetch only the high-priority objects:
 
 ```
-cargo run --bin client -- -c fetch -T rf --start-group 0 --end-group 3 --range-filter priority:0:0-63
+cargo run --bin client -- run fetch -T rf --start-group 0 --end-group 3 --range-filter priority:0:0-63
 ```
 
 ## Testing QUIC Stream Priority Scheduling
@@ -314,7 +370,7 @@ cargo run --bin relay -- --config /tmp/relay-throttle.yaml
 **Terminal 2 — high-priority publisher (track `demo`, publisher-priority=128):**
 
 ```
-cargo run --bin client -- -c publish-namespace -T demo \
+cargo run --bin client -- run publish-namespace -T demo \
   --publisher-priority 128 --no-cert-validation \
   --interval 0 --group-count 80 --objects-per-group 2 --payload-size 30000
 ```
@@ -322,7 +378,7 @@ cargo run --bin client -- -c publish-namespace -T demo \
 **Terminal 3 — low-priority publisher (track `demo2`, publisher-priority=128):**
 
 ```
-cargo run --bin client -- -c publish-namespace -T demo2 \
+cargo run --bin client -- run publish-namespace -T demo2 \
   --publisher-priority 128 --no-cert-validation \
   --interval 0 --group-count 80 --objects-per-group 2 --payload-size 30000
 ```
@@ -330,7 +386,7 @@ cargo run --bin client -- -c publish-namespace -T demo2 \
 **Terminal 4 — one subscriber to both tracks with different subscriber priorities:**
 
 ```
-cargo run --bin client -- -c subscribe \
+cargo run --bin client -- run subscribe \
   -T demo --subscriber-priority 10 \
   --extra-track "demo2:200" \
   --no-cert-validation --duration 90

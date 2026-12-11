@@ -14,3 +14,5 @@ moqtail.workspace = true
 clap.workspace = true
 rand.workspace = true
 serde_json.workspace = true
+nix = { version = "0.30", features = ["mman", "process", "signal"] }
+ratatui = "0.30"

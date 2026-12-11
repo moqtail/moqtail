@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1.94-bookworm AS chef
+FROM rust:1.100 AS chef
 
 RUN cargo install cargo-chef --locked --version 0.1.78
 
@@ -19,7 +19,7 @@ FROM chef AS builder
 
 # Downloads and compiles dependencies only; this layer stays cached until a manifest or Cargo.lock changes.
 COPY --from=planner /workspace/recipe.json ./
-RUN cargo chef cook -p relay --release --recipe-path recipe.json
+RUN cargo chef cook -p relay -p client --release --recipe-path recipe.json
 
 COPY Cargo.toml ./
 COPY Cargo.lock ./
@@ -27,11 +27,18 @@ COPY apps ./apps
 COPY libs ./libs
 COPY .git ./.git
 
-RUN cargo build -p relay --release \
+RUN cargo build -p relay -p client --release \
     && mkdir -p /workspace/rootfs/certs /workspace/rootfs/tmp \
     && chmod 1777 /workspace/rootfs/tmp
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+FROM gcr.io/distroless/cc-debian13:nonroot AS client
+
+COPY --from=builder /workspace/target/release/client /usr/local/bin/client
+
+ENTRYPOINT ["/usr/local/bin/client"]
+
+# Last, so a build without --target gives the relay.
+FROM gcr.io/distroless/cc-debian13:nonroot AS relay
 
 COPY --from=builder /workspace/target/release/relay /usr/local/bin/relay
 COPY --from=builder --chown=nonroot:nonroot /workspace/rootfs/ /

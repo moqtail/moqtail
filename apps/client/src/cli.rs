@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::filter_spec::{
+use crate::run::filter_spec::{
   FetchMarkerSpec, ObjectPropertySpec, parse_fetch_end_of_range, parse_location,
   parse_object_property, parse_range_filter, parse_track_property,
 };
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use moqtail::model::common::location::Location;
 use moqtail::model::control::constant::{GroupOrder, SwitchMode};
 use moqtail::model::parameter::message_parameter::MessageParameter;
@@ -115,7 +115,7 @@ pub enum Command {
   Fetch,
 }
 
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Debug)]
 #[command(
   name = "moqtail-client",
   author,
@@ -123,11 +123,21 @@ pub enum Command {
   about = "MOQtail test client"
 )]
 pub struct Cli {
-  /// Command to run (publish, publish-namespace, subscribe, subscribe-namespace,
-  /// subscribe-tracks, or fetch)
-  #[arg(long, short, value_enum)]
-  pub command: Command,
+  #[command(subcommand)]
+  pub mode: Mode,
+}
 
+#[derive(Subcommand, Debug)]
+pub enum Mode {
+  /// Run one test command against a relay
+  Run(Box<RunArgs>),
+  /// Load test a relay with publishers and many subscriber sessions
+  Perf(PerfArgs),
+}
+
+/// Where and how to open a session.
+#[derive(Args, Debug, Clone)]
+pub struct ConnectArgs {
   /// Server address (moqt:// URI, e.g. moqt://127.0.0.1:4433/path#type:value)
   #[arg(long, short, default_value = "moqt://127.0.0.1:4433")]
   pub server: String,
@@ -136,6 +146,80 @@ pub struct Cli {
   #[arg(long, value_enum, default_value = "web-transport")]
   pub transport: Transport,
 
+  /// Skip certificate validation (for testing with self-signed certs)
+  #[arg(long, default_value_t = false)]
+  pub no_cert_validation: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PerfArgs {
+  #[command(flatten)]
+  pub connect: ConnectArgs,
+
+  /// Namespace the perf tracks are published in; the tracks are perf-0, perf-1, ...
+  #[arg(long, short, default_value = "moqtail")]
+  pub namespace: String,
+
+  /// Publishers to run, each on its own track; subscriber i takes track i mod N
+  #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+  pub publishers: u32,
+
+  /// Subscriber sessions to hold open
+  #[arg(long, default_value_t = 100)]
+  pub subscribers: u32,
+
+  /// Subscriber sessions started per second, replacements included (0 = no limit)
+  #[arg(long, default_value_t = 50)]
+  pub ramp: u32,
+
+  /// Bitrate of each track in kbps
+  #[arg(long, default_value_t = 2000, value_parser = clap::value_parser!(u64).range(1..))]
+  pub bitrate: u64,
+
+  /// Interval between objects in milliseconds
+  #[arg(long, short, default_value_t = 33, value_parser = clap::value_parser!(u64).range(1..))]
+  pub interval: u64,
+
+  /// Number of objects per group
+  #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+  pub objects_per_group: u64,
+
+  /// How objects are sent and received
+  #[arg(long, value_enum, default_value = "subgroup")]
+  pub delivery_mode: DeliveryMode,
+
+  /// Worker processes the subscriber sessions are spread over (default: CPU count)
+  #[arg(long, value_parser = clap::value_parser!(u32).range(1..=crate::perf::MAX_WORKERS as i64))]
+  pub workers: Option<u32>,
+
+  /// Seconds to run, 0 = until you quit
+  #[arg(long, short, default_value_t = 0)]
+  pub duration: u64,
+
+  /// Write the run's summary as JSON to this file
+  #[arg(long)]
+  pub report: Option<String>,
+
+  /// Run without the interactive UI: the flags fix every setting, progress goes to
+  /// stderr and the summary to stdout. Also the default when stdout is not a terminal.
+  #[arg(long, default_value_t = false)]
+  pub no_tui: bool,
+
+  /// File every perf process logs to (default: moqtail-perf-<pid>.log in the temp
+  /// folder). RUST_LOG sets the level, warn by default.
+  #[arg(long)]
+  pub log_file: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RunArgs {
+  /// Command to run
+  #[arg(value_enum)]
+  pub command: Command,
+
+  #[command(flatten)]
+  pub connect: ConnectArgs,
+
   /// Track namespace
   #[arg(long, short, default_value = "moqtail")]
   pub namespace: String,
@@ -143,10 +227,6 @@ pub struct Cli {
   /// Track name
   #[arg(long, short = 'T', default_value = "demo")]
   pub track_name: String,
-
-  /// Skip certificate validation (for testing with self-signed certs)
-  #[arg(long, default_value_t = false)]
-  pub no_cert_validation: bool,
 
   /// Write a qlog trace of control messages into this folder (`.sqlog`, JSON-SEQ)
   #[arg(long)]
@@ -189,6 +269,11 @@ pub struct Cli {
   /// Payload size in bytes (publish only)
   #[arg(long, default_value_t = 1200)]
   pub payload_size: usize,
+
+  /// Payload size in bytes of each group's first Object, like a video keyframe
+  /// (publish and publish-namespace; default --payload-size)
+  #[arg(long)]
+  pub keyframe_size: Option<usize>,
 
   /// Subgroups each group is split into, Object i going to subgroup i mod N, each
   /// on its own stream (publish only)
@@ -234,21 +319,6 @@ pub struct Cli {
   /// (publish and publish-namespace).
   #[arg(long, default_value_t = false)]
   pub timestamp: bool,
-
-  /// Subscriber sessions to open, each with its own connection (subscribe only).
-  /// More than one, or --report, runs the subscribe as a load test.
-  #[arg(long, default_value_t = 1)]
-  pub sessions: u32,
-
-  /// Sessions started per second when --sessions is above one; 0 starts them all at
-  /// once (subscribe only).
-  #[arg(long, default_value_t = 0)]
-  pub ramp: u32,
-
-  /// Write the load test's results as JSON to this file: sessions, throughput,
-  /// gaps and the latency of Objects that carry a send time (subscribe only).
-  #[arg(long)]
-  pub report: Option<String>,
 
   /// Send an End of Group object after each group's last Object (publish and
   /// publish-namespace).

@@ -55,7 +55,7 @@ const PLAYER: Import = { name: 'MOQtailPlayer', from: 'moqtail/player' }
 const ENTRIES: Import[] = [
   { name: 'MOQtailClient', from: 'moqtail/client' },
   PLAYER,
-  { name: 'defineMOQtailVideo', from: 'moqtail/player/component' },
+  { name: 'defineMOQtailElements', from: 'moqtail/player/component' },
 ]
 
 /** `@moqtail/plugin-abr`'s sources, which `bundle()` reads so the sizes don't wait for its own build. */

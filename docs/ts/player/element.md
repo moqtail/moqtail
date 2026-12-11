@@ -1,5 +1,5 @@
 ---
-description: Register the <moqtail-video> element, give it a source and player options, and read its renditions, player and events.
+description: Register the <moqtail-video> element, give it a source and player options, read its renditions, player and events, and play on a canvas.
 ---
 
 # Use `<moqtail-video>`
@@ -17,14 +17,14 @@ npm install moqtail @videojs/media
 ## Register the element
 
 ```ts
-import { defineMOQtailVideo } from 'moqtail/player/component'
+import { defineMOQtailElements } from 'moqtail/player/component'
 
-defineMOQtailVideo()
+defineMOQtailElements()
 ```
 
-`defineMOQtailVideo()` registers the element as `moqtail-video`. Pass another name to register it under that name: `defineMOQtailVideo('live-video')`. It does nothing when the name is taken, or where there is no `customElements`, as in server-side rendering, so you can call it more than once.
+`defineMOQtailElements()` registers `moqtail-video` and `moqtail-canvas`. The player loads its sinks on first use, so an element the page doesn't use costs little. Pass a prefix to register them under other names: `defineMOQtailElements('live')` registers `live-video` and `live-canvas`. It skips a name that is taken, and does nothing where there is no `customElements`, as in server-side rendering, so you can call it more than once.
 
-To add behaviour to the element, extend `MOQtailVideoElement` and register your class with `customElements.define()`. The Video.js integration in [`apps/client-js/src/lib/videojs.ts`](https://github.com/moqtail/moqtail/blob/main/apps/client-js/src/lib/videojs.ts) registers `MediaAttachMixin(MOQtailVideoElement)` this way.
+To add behaviour to the element, extend `MOQtailVideoElement` and register your class with `customElements.define()`. The Video.js integration in [`apps/client-js/src/lib/videojs.ts`](https://github.com/moqtail/moqtail/blob/main/apps/client-js/src/lib/videojs.ts) registers `MediaAttachMixin(MOQtailVideoElement)` and `MediaAttachMixin(MOQtailCanvasElement)` this way.
 
 ## Set the source
 
@@ -75,7 +75,7 @@ video.source = {
 }
 ```
 
-Setting `source` fires `sourcechange`. When any of its fields differs from the last `source`, the element reloads; an equal one, such as a new object with the same fields, doesn't. Setting `src` alone keeps the rest of `source`. A `source` set on the element before `defineMOQtailVideo()` runs is kept.
+Setting `source` fires `sourcechange`. When any of its fields differs from the last `source`, the element reloads; an equal one, such as a new object with the same fields, doesn't. Setting `src` alone keeps the rest of `source`. A `source` set on the element before `defineMOQtailElements()` runs is kept.
 
 ### Choose the plugins
 
@@ -152,9 +152,26 @@ video.addEventListener('streamtypechange', () => console.log(video.streamType))
 
 For live streams the element also has `liveEdgeStart` and `targetLiveWindow`, which player UIs such as Video.js read to treat the stream as live. When a live stream has a DVR window, `currentTime`, `seekable` and `buffered` count from the start of the window. Without one, setting `currentTime` does nothing.
 
+## Play on a canvas
+
+`<moqtail-canvas>` takes the same `src`, `source`, attributes and player options as `<moqtail-video>`, and plays on a `<canvas>` in its shadow root through the `Playout` sink. Use it for LOC streams, which the `<video>` can't play:
+
+```html
+<moqtail-canvas src="moqt://relay.moqtail.dev#msf:moqtail-testsrc--catalog" autoplay muted></moqtail-canvas>
+```
+
+It differs from `<moqtail-video>` where the `Playout` sink does:
+
+- It plays live streams only. An on-demand stream is an `error`.
+- There is no DVR window: `seekable` is empty, `targetLiveWindow` is `0`, and setting `currentTime` does nothing.
+- `volume` and `muted` set the gain of its audio output.
+- With a player worker, the worker keeps the canvas it renders to. Each load after the first draws on a copy of the canvas, with the same attributes, put in its place.
+
+It fires `play`, `playing`, `pause`, `waiting`, `seeking`, `seeked`, `timeupdate`, `ended`, `ratechange` and `volumechange`, then `loadstart` on each load and `loadedmetadata` and `canplay` once the player is ready.
+
 ## More information
 
-- [`defineMOQtailVideo`](/ts/api/player/component/functions/defineMOQtailVideo) and [`MOQtailVideoElement`](/ts/api/player/component/classes/MOQtailVideoElement)
+- [`defineMOQtailElements`](/ts/api/player/component/functions/defineMOQtailElements), [`MOQtailVideoElement`](/ts/api/player/component/classes/MOQtailVideoElement) and [`MOQtailCanvasElement`](/ts/api/player/component/classes/MOQtailCanvasElement)
 - [`MOQtailSource`](/ts/api/player/component/interfaces/MOQtailSource) and [`MOQtailPlayerOptions`](/ts/api/player/interfaces/MOQtailPlayerOptions)
-- [Use `MOQtailPlayer`](/ts/player/player), for what the element doesn't expose, such as a `<canvas>`
+- [Use `MOQtailPlayer`](/ts/player/player), for what the elements don't expose
 - [Tune live latency](/ts/player/latency) and [Control adaptive bitrate](/ts/player/abr)

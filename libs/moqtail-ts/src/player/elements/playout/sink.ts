@@ -62,6 +62,7 @@ export class PlayoutSink extends MediaSink<PlayoutPadState> {
   #currentTime: number | undefined
   #bufferedEnd: number | undefined
   #playbackRate = 1
+  #volume = 1
   #played = false
   #ready = false
   #timeUpdate = -Infinity
@@ -121,15 +122,26 @@ export class PlayoutSink extends MediaSink<PlayoutPadState> {
 
   setPlaybackRate(rate: number): void {
     if (!(rate > 0 && Number.isFinite(rate))) throw new TypeError(`"playout" playback rate must be > 0, got ${rate}`)
+    if (rate === this.#playbackRate) return
 
     this.#playbackRate = rate
     void this.#engine.promise.then((engine) => engine.setPlaybackRate(rate))
+    this.dispatchEvent(new Event('ratechange'))
+  }
+
+  /** The audio's gain, from 0 (silent) to 1. */
+  setVolume(volume: number): void {
+    if (!(volume >= 0 && volume <= 1)) throw new TypeError(`"playout" volume must be in [0, 1], got ${volume}`)
+
+    this.#volume = volume
+    if (this.#output) this.#output.gain.gain.value = volume
   }
 
   async play(): Promise<void> {
     if (this.#state === 'playing' || this.#ended) return
 
     this.#state = 'playing'
+    this.dispatchEvent(new Event('play'))
     await (await this.#engine.promise).play()
 
     // shortcut: a context the page doesn't allow to start keeps resume() pending until a user gesture, with no autoplayblocked for audio yet
@@ -249,6 +261,7 @@ export class PlayoutSink extends MediaSink<PlayoutPadState> {
     this.#audio ??= createAudioOutput(sampleRate, numberOfChannels, this.#preroll).then(
       async (output) => {
         this.#output = output
+        output.gain.gain.value = this.#volume
 
         if (this.context.signal.aborted) {
           this.#closeAudio()

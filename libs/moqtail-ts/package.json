@@ -1,6 +1,6 @@
 {
   "name": "moqtail",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "Media Over QUIC Transport client implementation",
   "type": "module",
   "sideEffects": false,
@@ -77,7 +77,7 @@
     "docs": "typedoc"
   },
   "devDependencies": {
-    "@moqtail/plugin-abr": "^0.17.0",
+    "@moqtail/plugin-abr": "^0.18.0",
     "@microsoft/api-extractor": "^7.60.1",
     "@tsconfig/strictest": "^2.0.8",
     "@vitest/browser-playwright": "5.1.0",
@@ -92,7 +92,7 @@
     "vitest": "^5.1.0"
   },
   "peerDependencies": {
-    "@moqtail/plugin-abr": "^0.17.0",
+    "@moqtail/plugin-abr": "^0.18.0",
     "@videojs/media": "^10.8.0"
   },
   "peerDependenciesMeta": {

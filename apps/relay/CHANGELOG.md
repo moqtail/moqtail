@@ -1,5 +1,11 @@
 # relay
 
+## 0.20.0
+
+### Patch Changes
+
+- [#519](https://github.com/moqtail/moqtail/pull/519) [`9e5e2d3`](https://github.com/moqtail/moqtail/commit/9e5e2d3ade3eaa0ef59ef351fb6be3e1a8ebc3fc) Thanks [@DenizUgur](https://github.com/DenizUgur)! - A new SUBSCRIBE_NAMESPACE subscriber is no longer sent NAMESPACE for a session that ended while its tracks still held cached objects.
+
 ## 0.19.0
 
 ### Minor Changes

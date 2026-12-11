@@ -19,7 +19,8 @@
  * forwarding. Playback itself is the player's, covered by the other browser tests.
  */
 
-import { Attributes } from 'custom-media-element'
+import { getMediaElement } from '@videojs/media/dom'
+import type { VideoRendition } from '@videojs/media/media-tracks'
 import { afterEach, beforeAll } from 'vitest'
 import { abr, MlAbrController } from '@moqtail/plugin-abr'
 import { ssts, SstsSource, type MOQtailPlayerOptions } from '@/player'
@@ -30,15 +31,15 @@ import { ch07, ch07_vod, describe, expect, test, warmUp } from './harness/test'
 
 const TIMEOUT = 20_000
 const elements: MOQtailVideoElement[] = []
-// Created before the element is defined, with its config already set
+// Created before the element is defined, with its source already set
 const early = document.createElement('moqtail-video') as MOQtailVideoElement
-const earlyConfig = { catalogTimeoutMs: 5000 }
-early.config = earlyConfig
+const earlySource = { engine: { moqtail: { catalogTimeoutMs: 5000 } } }
+early.source = earlySource
 
 /** A muted `<moqtail-video>` in the page, with `attributes` set before it's connected. */
 function create(attributes: Record<string, string> = {}, config?: MOQtailPlayerOptions): MOQtailVideoElement {
   const el = document.createElement('moqtail-video') as MOQtailVideoElement
-  el.config = config
+  if (config) el.source = { engine: { moqtail: config } }
   el.muted = true
   for (const [name, value] of Object.entries(attributes)) el.setAttribute(name, value)
   document.body.append(el)
@@ -72,13 +73,13 @@ describe('component', () => {
   warmUp(ch07)
   beforeAll(() => defineMOQtailVideo())
 
-  test('defineMOQtailVideo registers once, and upgrades an element whose config was set before', () => {
+  test('defineMOQtailVideo registers once, and upgrades an element whose source was set before', () => {
     // `customElements.define` throws for a taken name: a second call must not
     expect(() => defineMOQtailVideo()).not.toThrow()
     customElements.upgrade(early)
     expect(customElements.get('moqtail-video')).toBe(MOQtailVideoElement)
     expect(early).toBeInstanceOf(MOQtailVideoElement)
-    expect(early.config).toBe(earlyConfig)
+    expect(early.source).toBe(earlySource)
   })
 
   test('live without an accessible window: no DVR, so targetLiveWindow 0, nothing seekable, and seeks ignored, plus tracks and renditions', async () => {
@@ -104,8 +105,8 @@ describe('component', () => {
     expect(el.seeking).toBe(false)
     expect(el.currentTime).toBeGreaterThanOrEqual(playhead)
 
-    expect([el.videoTracks.length, el.audioTracks.length, el.textTracks.length]).toEqual([1, 1, 0])
-    const renditions = [...el.videoRenditions]
+    expect([el.videoTracks.length, el.audioTracks.length, el.textTracks?.length]).toEqual([1, 1, 0])
+    const renditions = [...el.videoRenditions] as VideoRendition[]
     const expected = el.player!.mediaSources.flatMap((s) => s.getRenditions()).filter((r) => r.width !== undefined)
     expect(
       renditions.map((r) => [r.id, r.src, r.width, r.height, r.codec, r.frameRate, r.bitrate, r.selected]),
@@ -138,7 +139,7 @@ describe('component', () => {
     expect([el.videoRenditions.selectedIndex, el.player?.abrController]).toEqual([0, undefined])
   })
 
-  test('HTMLMediaElement: every member exists, and forwarded properties read as the inner video', async () => {
+  test('HTMLMediaElement: the members Video.js media elements forward read as the inner video', async () => {
     const el = create({ preload: 'auto' })
     el.src = ch07_vod.uri()
     await el.play()
@@ -150,17 +151,18 @@ describe('component', () => {
     el.currentTime = time
     await seeked
     // The sink may jump a gap after the seek
-    expect(Math.abs(el.nativeEl.currentTime - time)).toBeLessThan(1)
+    expect(Math.abs(getMediaElement(el)!.currentTime - time)).toBeLessThan(1)
 
     const members = new Set<string>()
     for (const proto of [HTMLMediaElement.prototype, HTMLVideoElement.prototype]) {
       for (const name of Object.getOwnPropertyNames(proto)) if (name !== 'constructor') members.add(name)
     }
-    // Attribute-backed members read from the element's attributes, which it forwards
-    const own = new Set<string>(['src', 'error', ...Attributes])
+    // Attribute-backed members read from the element's attributes, which it forwards; `defaultMuted` reads `muted`
+    const own = new Set<string>(['src', 'error', 'defaultmuted', ...MOQtailVideoElement.observedAttributes])
     for (const name of members) {
-      expect(name in el, name).toBe(true)
-      const value = Reflect.get(el.nativeEl, name)
+      // Video.js's media contract covers playback, not every HTMLMediaElement member (no `networkState`, `mediaKeys`, …)
+      if (!(name in el)) continue
+      const value = Reflect.get(getMediaElement(el)!, name)
       if (own.has(name.toLowerCase()) || typeof value === 'function' || typeof value === 'object') continue
       expect(Reflect.get(el, name), name).toBe(value)
     }
@@ -168,8 +170,9 @@ describe('component', () => {
     expect(el.buffered.length).toBeGreaterThan(0)
   })
 
-  test('src, load(), preload, and switch-from: each load is a new player, started as asked', async () => {
-    const el = create({ preload: 'none', 'switch-from': '' })
+  test('src, load(), preload, and source.switchFrom: each load is a new player, started as asked', async () => {
+    const el = create({ preload: 'none' })
+    el.source = { switchFrom: true }
     el.setAttribute('src', ch07.uri())
     const idle = el.player!
     await new Promise((resolve) => setTimeout(resolve))
@@ -217,13 +220,36 @@ describe('component', () => {
     expect(seen).toEqual(['live'])
   })
 
-  test('an empty config.plugins installs no plugins, not the defaults', () => {
+  test('source: src keeps the rest of it, an equal source keeps the player, and any change reloads', () => {
+    const el = create({ preload: 'none' })
+    let changes = 0
+    el.addEventListener('sourcechange', () => changes++)
+    const engine = (catalogTimeoutMs: number) => ({ moqtail: { catalogTimeoutMs } })
+
+    el.source = { src: ch07.uri(), switchFrom: true, engine: engine(5000) }
+    const first = el.player!
+    expect([el.src, first.options.catalogTimeoutMs]).toEqual([ch07.uri(), 5000])
+    el.source = { src: ch07.uri(), switchFrom: true, engine: engine(5000) }
+    expect(el.player).toBe(first)
+
+    el.src = ch07.uri('x=1')
+    expect(el.source).toEqual({ src: ch07.uri('x=1'), switchFrom: true, engine: engine(5000) })
+    const second = el.player!
+    expect(second).not.toBe(first)
+
+    el.source = { ...el.source, engine: engine(6000) }
+    expect(el.player).not.toBe(second)
+    expect(el.player?.options.catalogTimeoutMs).toBe(6000)
+    expect(changes).toBe(4)
+  })
+
+  test('an empty engine.moqtail.plugins installs no plugins, not the defaults', () => {
     const el = create({ preload: 'none' }, { plugins: [] })
     el.src = ch07.uri()
     expect(el.player?.options.plugins).toEqual([])
   })
 
-  test('SSTS through config.plugins: selectedIndex changes the switching set, without switch(), and -1 is automatic', async () => {
+  test('SSTS through engine.moqtail.plugins: selectedIndex changes the switching set, without switch(), and -1 is automatic', async () => {
     const el = create({}, { plugins: [ssts(), abr()] })
     el.src = ch07.uri()
     await el.play()
@@ -256,13 +282,15 @@ describe('component', () => {
     expect(el.seekable.start(0)).toBe(0)
     expect(el.seekable.end(0)).toBeLessThanOrEqual(20)
     const range = el.player!.mediaSink!.dvrRange!
-    expect(el.currentTime).toBeCloseTo(el.nativeEl.currentTime - range.start, 1)
+    expect(el.currentTime).toBeCloseTo(getMediaElement(el)!.currentTime - range.start, 1)
     expect(el.liveEdgeStart).toBeLessThanOrEqual(el.seekable.end(0))
     // A seek into the window lands at the same place in media time
     const seeked = next(el, 'seeked')
     el.currentTime = el.seekable.end(0) - 4
     await seeked
-    expect(Math.abs(el.nativeEl.currentTime - el.player!.mediaSink!.dvrRange!.start - el.currentTime)).toBeLessThan(0.5)
+    expect(
+      Math.abs(getMediaElement(el)!.currentTime - el.player!.mediaSink!.dvrRange!.start - el.currentTime),
+    ).toBeLessThan(0.5)
   })
 
   test('on-demand: streamType, finite duration, NaN liveEdgeStart and targetLiveWindow, and ended', async () => {

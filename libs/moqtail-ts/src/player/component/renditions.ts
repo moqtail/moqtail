@@ -22,13 +22,15 @@
  */
 
 import type {
-  AudioRendition,
-  AudioRenditionList,
-  AudioTrack,
-  VideoRendition,
-  VideoRenditionList,
-  VideoTrack,
-} from 'media-tracks'
+  AudioRenditionLike,
+  AudioTrackLike,
+  MediaAudioRenditionCapability,
+  MediaAudioTrackCapability,
+  MediaVideoRenditionCapability,
+  MediaVideoTrackCapability,
+  VideoRenditionLike,
+  VideoTrackLike,
+} from '@videojs/media'
 import {
   CapabilityCode,
   type MediaSourceElement,
@@ -39,20 +41,16 @@ import {
 import { logger } from '@/util'
 
 /** The element's media-tracks API. */
-export interface TrackHost {
-  readonly videoRenditions: VideoRenditionList
-  readonly audioRenditions: AudioRenditionList
-  addVideoTrack(kind: string, label?: string, language?: string): VideoTrack
-  addAudioTrack(kind: string, label?: string, language?: string): AudioTrack
-  removeVideoTrack(track: VideoTrack): void
-  removeAudioTrack(track: AudioTrack): void
-}
+type TrackHost = MediaVideoTrackCapability &
+  MediaAudioTrackCapability &
+  MediaVideoRenditionCapability &
+  MediaAudioRenditionCapability
 
 type Source = SourceElement & MediaSourceElement
-type ListedRendition = (VideoRendition | AudioRendition) & { active?: boolean }
+type ListedRendition = (VideoRenditionLike | AudioRenditionLike) & { active?: boolean }
 
 /** One media source's track and its renditions by id. */
-type Listed = ({ role: 'video'; track: VideoTrack } | { role: 'audio'; track: AudioTrack }) & {
+type Listed = ({ role: 'video'; track: VideoTrackLike } | { role: 'audio'; track: AudioTrackLike }) & {
   renditions: Map<string, ListedRendition>
 }
 
@@ -105,12 +103,12 @@ export class Renditions {
   }
 
   /** The playing rendition of the selected video track. */
-  activeVideo(): VideoRendition | undefined {
+  activeVideo(): VideoRenditionLike | undefined {
     for (const listed of this.#listed.values()) {
       if (listed.role !== 'video' || !listed.track.selected) continue
 
       const active = [...listed.renditions.values()].find((r) => r.active)
-      if (active) return active as VideoRendition
+      if (active) return active as VideoRenditionLike
     }
 
     return undefined
@@ -149,7 +147,7 @@ export class Renditions {
     for (const [id, rendition] of listed.renditions) {
       if (ids.has(id)) continue
       listed.renditions.delete(id)
-      listed.track.removeRendition(rendition as VideoRendition & AudioRendition)
+      listed.track.removeRendition(rendition as VideoRenditionLike & AudioRenditionLike)
     }
 
     for (const r of renditions) {

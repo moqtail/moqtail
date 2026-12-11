@@ -81,8 +81,7 @@
     "@microsoft/api-extractor": "^7.60.1",
     "@tsconfig/strictest": "^2.0.8",
     "@vitest/browser-playwright": "5.1.0",
-    "custom-media-element": "^1.4.7",
-    "media-tracks": "^0.3.5",
+    "@videojs/media": "^10.8.0",
     "playwright": "^1.65.0",
     "tsdown": "^0.23.7",
     "tslib": "^2.9.1",
@@ -94,14 +93,10 @@
   },
   "peerDependencies": {
     "@moqtail/plugin-abr": "^0.17.0",
-    "custom-media-element": "^1.4.7",
-    "media-tracks": "^0.3.5"
+    "@videojs/media": "^10.8.0"
   },
   "peerDependenciesMeta": {
-    "custom-media-element": {
-      "optional": true
-    },
-    "media-tracks": {
+    "@videojs/media": {
       "optional": true
     }
   },

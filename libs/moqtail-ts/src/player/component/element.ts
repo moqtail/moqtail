@@ -16,13 +16,22 @@
 
 /**
  * `<moqtail-video>`: a `<video>` in a shadow root, played by a `MOQtailPlayer` built from
- * `src` and `config`. HTMLMediaElement forwarding comes from custom-media-element, tracks and
- * renditions from media-tracks. Without `HTMLElement`, as in a server, the class still loads.
+ * `source`. `MOQtailVideoAdapter` drives the player, as a Video.js v10 media adapter that
+ * a framework component can also attach to its own `<video>`. HTMLMediaElement forwarding comes from
+ * Video.js's `CustomMediaElement`, tracks and renditions from its media-tracks. Without `HTMLElement`,
+ * as in a server, the class still loads.
  */
 
-import { CustomVideoElement } from 'custom-media-element'
-import { MediaTracksMixin } from 'media-tracks'
-import type { VideoRendition } from 'media-tracks'
+import type {
+  EngineAdapter,
+  MediaAudioRenditionCapability,
+  MediaAudioTrackCapability,
+  MediaVideoRenditionCapability,
+  MediaVideoTrackCapability,
+  VideoRenditionLike,
+} from '@videojs/media'
+import { CustomMediaElement, HTMLVideoAdapter } from '@videojs/media/dom'
+import { MediaTracksMixin } from '@videojs/media/media-tracks'
 import { abr } from '@moqtail/plugin-abr'
 import {
   liveBuffer,
@@ -33,49 +42,97 @@ import {
   type PlayerEvents,
   type StreamType,
 } from '@/player'
+import { deepEqual } from '@/player/util/json'
 import { Renditions } from './renditions'
+
+/** @public What to play, and how: the shape of `source` on Video.js v10's media adapters. */
+export interface MOQtailSource {
+  /** The MSF URL to play. Mirrors `src`. */
+  src?: string | undefined
+  /** Switches renditions with SWITCH_FROM, which moves the subscription to the new track, instead of a second subscription. */
+  switchFrom?: boolean | undefined
+  /** Player options, keyed by the engine that reads them. */
+  engine?: MOQtailEngineConfig | undefined
+}
+
+/** @public The engines a `MOQtailSource` configures. */
+export interface MOQtailEngineConfig {
+  /**
+   * The `MOQtailPlayer`'s options. Without plugins, `liveBuffer()` and `abr()` are the ones; a list, even an
+   * empty one, is taken as written, so one without them plays without a buffer or ABR controller.
+   */
+  moqtail?: MOQtailPlayerOptions | undefined
+}
+
+/** @public The props a framework component syncs onto the adapter, with their defaults. */
+export interface MOQtailVideoAdapterProps {
+  src: string
+  source: MOQtailSource | null
+}
 
 const MEDIA_ERROR_CODES: Record<PlayerErrorCategory, number> = { aborted: 1, network: 2, media: 3, source: 4 }
 
-/** @public A `<video>`-backed element implementing HTMLMediaElement and the media-ui-extensions IDL. */
-export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
-  static override getTemplateHTML = (attrs: Record<string, string>): string => {
-    // The sink attaches the media source; a moqt:// src on the inner video would only fail
-    const { src: _, ...rest } = attrs
-    return CustomVideoElement.getTemplateHTML(rest)
-  }
+/** An event of the adapter's own, as opposed to one forwarded from the `<video>`. */
+class MOQtailMediaEvent extends Event {}
+
+/** `HTMLVideoAdapter` with media-tracks' track and rendition lists, which the mixin adds to its prototype. */
+class MediaTracksVideoAdapter extends HTMLVideoAdapter {}
+interface MediaTracksVideoAdapter
+  extends
+    MediaVideoTrackCapability,
+    MediaAudioTrackCapability,
+    MediaVideoRenditionCapability,
+    MediaAudioRenditionCapability {}
+MediaTracksMixin(MediaTracksVideoAdapter)
+
+/** @public HTMLMediaElement and the media-ui-extensions IDL over a `MOQtailPlayer`, for Video.js v10. */
+export class MOQtailVideoAdapter
+  extends MediaTracksVideoAdapter
+  implements MOQtailVideoAdapterProps, EngineAdapter<MOQtailPlayer, HTMLVideoElement>
+{
+  static readonly defaultProps: MOQtailVideoAdapterProps = { src: '', source: null }
 
   /** What `on()` added, given to each new player. */
   readonly #listeners = new Map<keyof PlayerEvents, Set<PlayerEvents[keyof PlayerEvents]>>()
-  #config: MOQtailPlayerOptions | undefined
+  #source: MOQtailSource | null = null
   #player: MOQtailPlayer | undefined
   #renditions: Renditions | undefined
   /** The previous player's teardown; the next one waits for it, since both drive the same video. */
   #destroyed: Promise<void> = Promise.resolve()
   #streamType: StreamType = 'unknown'
   #error: MediaError | null = null
+  #src = ''
 
   constructor() {
     super()
-    // Set on the instance before the element was defined: move it to the accessor
-    if (Object.hasOwn(this, 'config')) {
-      const value = this.config
-      Reflect.deleteProperty(this, 'config')
-      this.config = value
-    }
+    // The video's own `error` is left out: the sink recovers from those, and fatal ones arrive through the player
+    this.addEventListener('error', stopForwardedEvent)
   }
 
   /**
-   * Player options, read on each load. Without plugins, `liveBuffer()` and `abr()` are the ones; a
-   * list, even an empty one, is taken as written, so one without them plays without a buffer or ABR controller.
-   * Changing it doesn't restart playback.
+   * What to play (`src`) and how (`switchFrom`, `engine.moqtail`). Assigning it sets `src` and fires
+   * `sourcechange`. A change to any of them reloads; an equal source, such as an inline React prop, doesn't.
    */
-  get config(): MOQtailPlayerOptions | undefined {
-    return this.#config
+  get source(): MOQtailSource | null {
+    return this.#source
   }
 
-  set config(value: MOQtailPlayerOptions | undefined) {
-    this.#config = value
+  set source(value: MOQtailSource | null) {
+    const source = value ?? null
+    if (source === this.#source) return
+
+    const previous = this.#source
+    const src = source?.src ?? ''
+    const changed =
+      src !== this.#src ||
+      Boolean(source?.switchFrom) !== Boolean(previous?.switchFrom) ||
+      !deepEqual(source?.engine?.moqtail, previous?.engine?.moqtail)
+
+    this.#source = source
+    this.#src = src
+    this.dispatchEvent(new MOQtailMediaEvent('sourcechange'))
+
+    if (changed) this.load()
   }
 
   get player(): MOQtailPlayer | undefined {
@@ -98,7 +155,12 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
     this.#player?.off(event, listener)
   }
 
-  get streamType(): StreamType {
+  /** `player`, as the engine Video.js expects of an adapter (its `EngineAdapter`), for its framework bindings. */
+  get engine(): MOQtailPlayer | null {
+    return this.#player ?? null
+  }
+
+  override get streamType(): StreamType {
     return this.#streamType
   }
 
@@ -106,12 +168,12 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
    * The video rendition playing now, which `selected` doesn't tell: it marks the renditions ABR may
    * pick. `videoRenditions` fires `activechange` when it changes.
    */
-  get activeVideoRendition(): VideoRendition | undefined {
+  get activeVideoRendition(): VideoRenditionLike | undefined {
     return this.#renditions?.activeVideo()
   }
 
   /** Proposal 0007: where the live edge starts, in seconds; `NaN` on demand. */
-  get liveEdgeStart(): number {
+  override get liveEdgeStart(): number {
     return (this.#player?.mediaSink?.liveEdgeStart ?? NaN) - this.#offset()
   }
 
@@ -119,28 +181,29 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
    * Proposal 0007: live, `Infinity` with an accessible window (DVR) and `0` without; `NaN` otherwise.
    * Players such as Video.js treat a media as live only when it has this and `liveEdgeStart`.
    */
-  get targetLiveWindow(): number {
+  override get targetLiveWindow(): number {
     if (this.#streamType !== 'live') return NaN
     return this.#dvrRange ? Infinity : 0
   }
 
   /**
-   * Live with an accessible window, the element's times count from the window's start: seekbars
-   * such as Video.js's start at 0. The inner video and the player keep media time.
+   * Live with an accessible window, the adapter's times count from the window's start: seekbars
+   * such as Video.js's start at 0. The video and the player keep media time.
    */
   override get currentTime(): number {
-    return this.nativeEl.currentTime - this.#offset()
+    return super.currentTime - this.#offset()
   }
 
   override set currentTime(value: number) {
     // Live without an accessible window has no DVR (MSF 5.2.46)
     if (this.#streamType === 'live' && !this.#dvrRange) return
-    this.nativeEl.currentTime = value + this.#offset()
+    super.currentTime = value + this.#offset()
   }
 
   /** Live, the accessible window, or nothing without one. */
   override get seekable(): TimeRanges {
-    if (this.#streamType !== 'live') return this.nativeEl.seekable
+    // Before a video is attached, Video.js has no ranges; the element keeps HTMLMediaElement's empty ones
+    if (this.#streamType !== 'live') return super.seekable ?? timeRanges([])
 
     const range = this.#dvrRange
     return timeRanges(range ? [[0, range.end - range.start]] : [])
@@ -148,7 +211,7 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
 
   override get buffered(): TimeRanges {
     const offset = this.#offset()
-    const native = this.nativeEl.buffered
+    const native = super.buffered ?? timeRanges([])
     if (offset === 0) return native
 
     const pairs: [number, number][] = []
@@ -164,28 +227,48 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
     return this.#error
   }
 
-  /** The inner video's `error` is left out: the sink recovers from those, and fatal ones arrive through the player. */
-  override handleEvent(event: Event): void {
-    if (event.type !== 'error') super.handleEvent(event)
+  /**
+   * The MSF URL to play. Each change destroys the player and builds a new one; `''` stops playback.
+   * It replaces `source.src` and keeps the rest of `source`.
+   */
+  override get src(): string {
+    return this.#src
   }
 
-  override attributeChangedCallback(name: string, oldValue?: string | null, newValue?: string | null): void {
-    if (name !== 'src') super.attributeChangedCallback(name, oldValue, newValue)
-    else if (oldValue !== newValue) this.load()
+  override set src(value: string) {
+    if (value === this.#src) return
+
+    const { src: _, ...how } = this.#source ?? {}
+    const next: MOQtailSource = { ...how, ...(value && { src: value }) }
+    this.source = Object.keys(next).length > 0 ? next : null
   }
 
-  /** Destroys the player, then builds a new one from `src` and `config`, as `preload` and `autoplay` ask. */
+  /** A `src` set before there was a video to play on loads now. */
+  override attach(target: HTMLVideoElement): void {
+    super.attach(target)
+
+    if (this.#src && !this.#player) this.load()
+  }
+
+  override destroy(): void {
+    this.#unload()
+    this.removeEventListener('error', stopForwardedEvent)
+    super.destroy()
+  }
+
+  /** Destroys the player, then builds a new one from `source`, as `preload` and `autoplay` ask. */
   override load(): void {
     this.#unload()
 
-    const src = this.getAttribute('src')
-    if (!src) return
+    const src = this.#src
+    const video = this.target as HTMLVideoElement | null
+    if (!src || !video) return
 
     let player: MOQtailPlayer
     try {
       player = new MOQtailPlayer(this.#playerOptions())
-        .source(src, { switchFrom: this.hasAttribute('switch-from') })
-        .sink(this.nativeEl)
+        .source(src, { switchFrom: this.#source?.switchFrom ?? false })
+        .sink(video)
     } catch (error) {
       queueMicrotask(() => this.#fail(asPlayerError(error)))
       return
@@ -201,7 +284,7 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
     if (this.autoplay) {
       // A failure is the `error` event, or a blocked autoplay
       void this.play().catch(() => {})
-    } else if (this.getAttribute('preload') !== 'none') {
+    } else if (this.preload !== 'none') {
       void this.#init(player).catch(() => {})
     }
   }
@@ -214,9 +297,9 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
     await player.play()
   }
 
-  /** `config`, with `liveBuffer()` and `abr()` as the plugins when it sets none. */
+  /** `source.engine.moqtail`, with `liveBuffer()` and `abr()` as the plugins when it sets none. */
   #playerOptions(): MOQtailPlayerOptions {
-    const config = this.#config ?? {}
+    const config = this.#source?.engine?.moqtail ?? {}
     if (config.plugins) return config
     return { ...config, plugins: [liveBuffer(), abr()] }
   }
@@ -265,8 +348,25 @@ export class MOQtailVideoElement extends MediaTracksMixin(CustomVideoElement) {
 
   #fail(error: PlayerError): void {
     this.#error = mediaError(error)
-    this.dispatchEvent(new Event('error'))
+    this.dispatchEvent(new MOQtailMediaEvent('error'))
   }
+}
+
+/** @public A `<video>`-backed element implementing HTMLMediaElement and the media-ui-extensions IDL. */
+export class MOQtailVideoElement extends CustomMediaElement('video', MOQtailVideoAdapter) {
+  constructor() {
+    super()
+    // Set on the instance before the element was defined: move it to the accessor
+    if (Object.hasOwn(this, 'source')) {
+      const value = this.source
+      Reflect.deleteProperty(this, 'source')
+      this.source = value
+    }
+  }
+}
+
+function stopForwardedEvent(event: Event): void {
+  if (!(event instanceof MOQtailMediaEvent)) event.stopImmediatePropagation()
 }
 
 function asPlayerError(error: unknown): PlayerError {

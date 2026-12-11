@@ -20,13 +20,13 @@ The player's ABR controllers are in `@moqtail/plugin-abr`, a peer dependency of 
 yarn add @moqtail/plugin-abr
 ```
 
-If you use `<moqtail-video>`, also install its two optional peer dependencies:
+If you use `<moqtail-video>`, also install its optional peer dependency:
 
 ```sh
-npm install custom-media-element media-tracks
+npm install @videojs/media
 ```
 
-Only `moqtail/player/component` imports them. The client and `MOQtailPlayer` work without them.
+Only `moqtail/player/component` imports it. The client and `MOQtailPlayer` work without it.
 
 The player loads the code of the `<video>` and `<canvas>` sinks, the WebCodecs decoder and the LOCMAF source when a stream first needs it, from chunks your bundler emits next to your app. [Bundle size](/ts/reference/bundle-size) lists what each import costs.
 

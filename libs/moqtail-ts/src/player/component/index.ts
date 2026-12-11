@@ -16,7 +16,13 @@
 
 import { MOQtailVideoElement } from './element'
 
-export { MOQtailVideoElement } from './element'
+export {
+  MOQtailVideoAdapter,
+  MOQtailVideoElement,
+  type MOQtailEngineConfig,
+  type MOQtailSource,
+  type MOQtailVideoAdapterProps,
+} from './element'
 
 /** @public Registers `MOQtailVideoElement` as `name`. A no-op when it's taken or there's no `customElements`. */
 export function defineMOQtailVideo(name = 'moqtail-video'): void {

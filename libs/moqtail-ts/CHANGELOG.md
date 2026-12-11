@@ -1,5 +1,81 @@
 # moqtail-ts
 
+## 0.18.0
+
+### Minor Changes
+
+- [#519](https://github.com/moqtail/moqtail/pull/519) [`fd841c8`](https://github.com/moqtail/moqtail/commit/fd841c85063476b93be08b3f8d8b60caf65d1978) Thanks [@DenizUgur](https://github.com/DenizUgur)! - A request whose stream the peer closes or resets before answering rejects with the new `RequestClosedError`, and the session stays up. It closed the whole client. A protocol violation still ends the session.
+
+- [#519](https://github.com/moqtail/moqtail/pull/519) [`e9bb1ce`](https://github.com/moqtail/moqtail/commit/e9bb1ce5a3004542741f6a5bac03775fa7b4971f) Thanks [@DenizUgur](https://github.com/DenizUgur)! - `<moqtail-video>.activeVideoRendition` is the video rendition playing now. A rendition's `selected` only says ABR may pick it.
+
+- [#519](https://github.com/moqtail/moqtail/pull/519) [`e8ab3f9`](https://github.com/moqtail/moqtail/commit/e8ab3f9dd16373ae53b70ab88d37bc9475f24103) Thanks [@DenizUgur](https://github.com/DenizUgur)! - `<moqtail-video>.on()` and `off()` listen to the element's player across `src` changes: a listener stays on each new player and never hears a replaced one.
+
+- [#519](https://github.com/moqtail/moqtail/pull/519) [`0cdff88`](https://github.com/moqtail/moqtail/commit/0cdff88f2bd87aaa18b5164b9f0527ab71c62507) Thanks [@DenizUgur](https://github.com/DenizUgur)! - `player.bufferController.targetLatency` changes the live target latency while playing. `liveBuffer()` applies it from the next `timeupdate`.
+
+- [#498](https://github.com/moqtail/moqtail/pull/498) [`587a808`](https://github.com/moqtail/moqtail/commit/587a8088c48a3c4d2af419c32f02ce639beebf75) Thanks [@DenizUgur](https://github.com/DenizUgur)! - Add the CODEC_STRING (0x11) LOC property from draft-ietf-moq-loc-05, and `Timestamp.toMicros()`, which applies the draft's Timescale rule (µs since the Unix epoch when no Timescale is present).
+
+- [#517](https://github.com/moqtail/moqtail/pull/517) [`6e6f0e5`](https://github.com/moqtail/moqtail/commit/6e6f0e5954d03d26c8140a272b15564fb4d0f3cc) Thanks [@DenizUgur](https://github.com/DenizUgur)! - The player follows draft-einarsson-moq-locmaf-02 (LOCMAF 0.4). It plays a `locmaf` track whose `packagingMetadata` holds `version=0.4`, in place of the `locmafVersion` field. Rebuilt chunks carry the mfhd sequence number (field IDs 18 and 20), and a video track without an edit list gets trun version 1 in every chunk.
+
+- [`926171a`](https://github.com/moqtail/moqtail/commit/926171a2356299d0455cae34001b0703910a1742) Thanks [@DenizUgur](https://github.com/DenizUgur)! - Control messages, message parameters and setup options are plain data, coded by one table-driven codec: `MOQtailPlayer` is about 6 kB gzip smaller.
+
+  - Messages are objects tagged by `kind` (`{ kind: 'subscribe', requestId, fullTrackName, parameters }`) instead of classes. Test a request's result with `isRequestError(result)` instead of `instanceof RequestError`. `reasonPhrase` and `errorReason` are strings.
+  - `MessageParameters` is an object keyed by parameter (`{ forward: true, fillParameters: { locationFilter } }`) instead of an array of parameter classes. `subscribe`, `fetch`, `subscribeUpdate`, `publish` and the namespace calls take it as `parameters`.
+  - `SetupOptions` is an object (`{ maxFilterRanges: 8n, moqtImplementation: 'app' }`) instead of a builder. Options of other types go in `extensions`.
+  - `locationFilter(type, …)` builds a `LocationFilter`; `startLocation`, `endLocation`, `absoluteStart` and `fetchRange` are functions of one.
+  - `ObjectDatagramType` and `SubgroupHeaderType` are numbers; their bit helpers are unchanged.
+
+- [`65261cb`](https://github.com/moqtail/moqtail/commit/65261cbec2ae56677fc1a05d74fbcba1c10100ea) Thanks [@DenizUgur](https://github.com/DenizUgur)! - `liveBuffer()` takes `tolerance`, `stallThreshold`, `minRate`, `jumpFactor` and `jumpTolerance` alongside `catchupRate` and `targetLatency`, so every value the controller tunes with is configurable. The defaults are unchanged.
+
+  The playout sink takes a `preroll` option, `player.sink(canvas, { preroll })`: the media seconds it queues before playback starts or restarts after a stall (default 0.5). Lower it together with `stallThreshold` to hold a forward buffer under 0.5 s.
+
+- [#499](https://github.com/moqtail/moqtail/pull/499) [`0910636`](https://github.com/moqtail/moqtail/commit/091063621ebbc4d897d16eec7765b72556e0b772) Thanks [@DenizUgur](https://github.com/DenizUgur)! - A built-in `loc` source reads LOC switching sets (draft-ietf-moq-loc-05). Its pads carry `loc` packets, with the WebCodecs decoder config (`decoderConfig`), the init data and the track's Timescale (`timescale`) as pad properties.
+
+- [#502](https://github.com/moqtail/moqtail/pull/502) [`fd2f2e5`](https://github.com/moqtail/moqtail/commit/fd2f2e563b4761bd7727a23a1e05342b300fbfd0) Thanks [@DenizUgur](https://github.com/DenizUgur)! - The chain loads the transforms a pad needs to reach a sink, after the declared elements and in the fewest steps, so LOC catalogs play with `player.sink(canvas)`. The catalog keeps only the switching sets a declared sink can reach, and an element definition's optional `supports(track)` drops renditions it can't handle: `mse` and `webcodecs` ask the browser. Element contexts gain `cost(track)`.
+
+  Breaking: `player.transform()` takes a transform element definition and its options, like `sink()`, instead of an instance. The package is pre-1.0, so there is no compatibility overload.
+
+- [#519](https://github.com/moqtail/moqtail/pull/519) [`8c4793f`](https://github.com/moqtail/moqtail/commit/8c4793fc03fe0f98cae44b8cf81006a9f963c988) Thanks [@DenizUgur](https://github.com/DenizUgur)! - `MOQtailPlayerOptions.client` takes a `MOQtailClient` you opened, so a page needs one session for the player and the rest of the app. The player uses it as it is and never disconnects or reconnects it, and fails with `SESSION_LOST` when its session ends. For the shared client, `client` takes every `MOQtailClient` option but `url`. `client.reconnectAttempts` moves to the top-level `reconnectAttempts` option.
+
+- [#497](https://github.com/moqtail/moqtail/pull/497) [`d5ca91f`](https://github.com/moqtail/moqtail/commit/d5ca91f4c722e59e505ca8a5f1fe649191e4f69b) Thanks [@DenizUgur](https://github.com/DenizUgur)! - Pads carry a `Packet` (the track's rendition id, location, object properties and payload) instead of a `MoqtObject`: custom elements read `item.packet` in `receive()` and write `{ type: 'packet', packet }`.
+
+- [#501](https://github.com/moqtail/moqtail/pull/501) [`5b2a82a`](https://github.com/moqtail/moqtail/commit/5b2a82a518bd551ca3392397f7f1826da827b4de) Thanks [@DenizUgur](https://github.com/DenizUgur)! - A `playout` sink, through `player.sink(canvas)`, plays `raw` audio through an AudioWorklet and draws `raw` video on a canvas in sync with it. It keeps three decoded frames, and its `buffered` counts what the decoder holds encoded, so `liveBuffer()` holds the configured buffer through its playback rate, on WebKit too, and its forward seeks. It dispatches `waiting` when video or audio arrives later than its frame rate or sample rate allows, and `playing` once it's back. It refuses non-live streams, and a seek back throws.
+
+- [`c87a3a3`](https://github.com/moqtail/moqtail/commit/c87a3a3a965aeab22241e838510134d539efd433) Thanks [@DenizUgur](https://github.com/DenizUgur)! - `MediaSinkElement` has a `preciseRate` flag: whether `setPlaybackRate()` keeps the clock running. `liveBuffer()` holds latency with jumps only on a sink without one, which the `mse` sink is on WebKit. A custom media sink sets it.
+
+- [#500](https://github.com/moqtail/moqtail/pull/500) [`963a45d`](https://github.com/moqtail/moqtail/commit/963a45da15aa27f92c33285b7da16070b2295581) Thanks [@DenizUgur](https://github.com/DenizUgur)! - A built-in `webcodecs` transform decodes a `loc` pad into a `raw` pad of `VideoFrame`s or `AudioData`, one pad per instance. Pads carry these as `{ type: 'frame', frame }` items: a `Frame` has the `track`, `location` and `properties` of the object it was decoded from, and the receiver closes its `payload`. It decodes only once the consumer took the frame before: a frame's write resolves once it's taken, so packets wait encoded in the transform rather than as frames pinning decoder buffers. It sends the seconds it holds downstream as a `{ type: 'held', seconds }` pad signal whenever they change, and holds the source back past 10 s.
+
+- [#504](https://github.com/moqtail/moqtail/pull/504) [`f8ba3c5`](https://github.com/moqtail/moqtail/commit/f8ba3c511715cc6522151a75c947d6a1f070ca34) Thanks [@DenizUgur](https://github.com/DenizUgur)! - The player runs `webcodecs` decoding and `playout` canvas rendering in a worker of its own where the browser allows it, linking them inside the worker so decoded frames stay off the main thread. `preferWorker: false` keeps them on the main thread. `serveWorker` from `moqtail/player/worker`, with the `worker` player option, runs your own elements' engines in that worker: an element's `threads` probe gives it `context.worker`. `ElementContext.fail` reports an element's fatal error from outside `receive()`.
+
+- [#516](https://github.com/moqtail/moqtail/pull/516) [`fdcd722`](https://github.com/moqtail/moqtail/commit/fdcd7223c1a0766eb7dfa7be9149e0517aa71bc5) Thanks [@DenizUgur](https://github.com/DenizUgur)! - Move the ABR controller to a new package, `@moqtail/plugin-abr`. `abr`, `MlAbrController`, `Action` and their types are no longer exported from `moqtail/player`: import them from `@moqtail/plugin-abr`. Its root entry exports every controller and `abr()`, the default controller, which can change between releases. `@moqtail/plugin-abr/ml` exports `mlAbr()`, the neural network controller that `abr()` is today. `moqtail` lists the package as a peer dependency, and `<moqtail-video>` still installs `abr()` by default.
+
+- [#512](https://github.com/moqtail/moqtail/pull/512) [`f6c9997`](https://github.com/moqtail/moqtail/commit/f6c9997fa27c535f9d8df56471b24359437d78b2) Thanks [@zafergurel](https://github.com/zafergurel)! - A subgroup object without properties, sent on a stream whose header type has properties, now carries an empty properties field. It carried none, so a receiver read the rest of the stream wrong: a relay dropped every End of Group status object a publisher sent after an object with LOC properties. A published subgroup stream's header now always has properties, so a later object can carry them when the first had none.
+
+  Breaking: `SubgroupObject.serialize(previousObjectId, headerType)` requires the stream's header type, which decides whether the object carries a properties field. It throws a `ProtocolViolationError` for an object with properties under a header type without them, and `SendStream.write` throws a `TypeError` for a subgroup object on a fetch stream.
+
+- [#520](https://github.com/moqtail/moqtail/pull/520) [`3c233e4`](https://github.com/moqtail/moqtail/commit/3c233e457c08b7a98ed4e5a7411258733d59744e) Thanks [@cjpillsbury](https://github.com/cjpillsbury)! - `<moqtail-video>` is built on a Video.js v10 media adapter, so Video.js players for HTML and React can share the same MOQtail playback.
+
+  - `MOQtailVideoAdapter`, from `moqtail/player/component`, holds what the element did: it plays a `MOQtailPlayer` on the `<video>` it is attached to, and exposes it as `player` and as `engine`. `<moqtail-video>` wraps it, and a framework component can attach it to its own `<video>`.
+  - `source` replaces `config` and the `switch-from` attribute, in the shape Video.js v10's media elements share: `{ src, switchFrom, engine: { moqtail: options } }`. Setting it fires `sourcechange`, and a change to any field reloads, including the player options. Setting `src` keeps the rest of `source`.
+  - The optional peer dependency is `@videojs/media` 10.8 or later, in place of `custom-media-element` and `media-tracks`.
+  - The element forwards the members of the media element API that Video.js v10 media elements forward. Members outside playback, such as `networkState`, `mediaKeys` and `requestVideoFrameCallback()`, are no longer on it. `el.nativeEl` is gone: `getMediaElement(el)` from `@videojs/media/dom` returns the `<video>` it plays on.
+  - The client app uses Video.js 10.8 and sets `source`.
+
+### Patch Changes
+
+- [`51e404e`](https://github.com/moqtail/moqtail/commit/51e404e3f3c519c90b8bbd10b1c8a7d13e9b190c) Thanks [@DenizUgur](https://github.com/DenizUgur)! - `publishDone()` reports `TRACK_ENDED` when no status code is given, matching its default reason phrase. It reported `INTERNAL_ERROR`.
+
+- [#519](https://github.com/moqtail/moqtail/pull/519) [`cc92490`](https://github.com/moqtail/moqtail/commit/cc924907f9b7a9b5abf46e51d70f99aecfecd555) Thanks [@DenizUgur](https://github.com/DenizUgur)! - A data stream the client stops reading, on `unsubscribe()` or a player teardown, ends as a reset at debug level. It logged `RecvStream closed with incomplete data` as an error.
+
+- [`51e404e`](https://github.com/moqtail/moqtail/commit/51e404e3f3c519c90b8bbd10b1c8a7d13e9b190c) Thanks [@DenizUgur](https://github.com/DenizUgur)! - Subscriber priority is rounded and clamped to 0-255. A fractional value no longer disconnects the session.
+
+- [`51e404e`](https://github.com/moqtail/moqtail/commit/51e404e3f3c519c90b8bbd10b1c8a7d13e9b190c) Thanks [@DenizUgur](https://github.com/DenizUgur)! - A subscription's stream ends on `unsubscribe()` and when the session ends, so a loop reading it finishes instead of waiting forever.
+
+- [`51e404e`](https://github.com/moqtail/moqtail/commit/51e404e3f3c519c90b8bbd10b1c8a7d13e9b190c) Thanks [@DenizUgur](https://github.com/DenizUgur)! - Setting `config.plugins = []` on `<moqtail-video>` installs no plugins. It installed `liveBuffer()` and `abr()`, which are now installed only when `config.plugins` is unset.
+
+- [`08ee5a5`](https://github.com/moqtail/moqtail/commit/08ee5a59bde2aee5f72d8d97c6f1155078efb899) Thanks [@DenizUgur](https://github.com/DenizUgur)! - reduced bundle size by loading elements lazily
+- Updated dependencies [[`fdcd722`](https://github.com/moqtail/moqtail/commit/fdcd7223c1a0766eb7dfa7be9149e0517aa71bc5)]:
+  - @moqtail/plugin-abr@0.18.0
+
 ## 0.17.0
 
 ### Minor Changes

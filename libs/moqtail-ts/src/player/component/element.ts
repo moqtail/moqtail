@@ -28,9 +28,10 @@ import type {
   MediaAudioTrackCapability,
   MediaVideoRenditionCapability,
   MediaVideoTrackCapability,
+  VideoRenditionLike,
 } from '@videojs/media'
 import { CustomMediaElement, HTMLVideoAdapter } from '@videojs/media/dom'
-import { MediaTracksMixin, type VideoRendition } from '@videojs/media/media-tracks'
+import { MediaTracksMixin } from '@videojs/media/media-tracks'
 import { abr } from '@moqtail/plugin-abr'
 import {
   liveBuffer,
@@ -42,7 +43,7 @@ import {
   type StreamType,
 } from '@/player'
 import { deepEqual } from '@/player/util/json'
-import { Renditions, type TrackHost } from './renditions'
+import { Renditions } from './renditions'
 
 /** @public What to play, and how: the shape of `source` on Video.js v10's media adapters. */
 export interface MOQtailSource {
@@ -167,7 +168,7 @@ export class MOQtailVideoAdapter
    * The video rendition playing now, which `selected` doesn't tell: it marks the renditions ABR may
    * pick. `videoRenditions` fires `activechange` when it changes.
    */
-  get activeVideoRendition(): VideoRendition | undefined {
+  get activeVideoRendition(): VideoRenditionLike | undefined {
     return this.#renditions?.activeVideo()
   }
 
@@ -274,8 +275,7 @@ export class MOQtailVideoAdapter
     }
 
     this.#player = player
-    // The mixin types its lists by capability; they are media-tracks' own classes, which `Renditions` drives
-    this.#renditions = new Renditions(this as unknown as TrackHost, player)
+    this.#renditions = new Renditions(this, player)
     player.on('error', (error) => this.#fail(error))
     player.on('streamtypechange', (type) => this.#setStreamType(type))
     // Last, so the app's listeners read the element's state already updated

@@ -43,6 +43,7 @@ import type {
 } from '@/model'
 import type { MOQtailClient } from './client'
 import type { DataEvent } from './data_event'
+import type { TransportMode } from '@/client/qmux/transport'
 import type { FetchRequest } from '@/client/request/fetch'
 import type { PendingRequest } from '@/client/request/pending'
 import type { SubscribeRequest } from '@/client/request/subscribe'
@@ -172,6 +173,15 @@ export type MOQtailClientOptions = {
   fillOpenTimeoutMs?: number
   /** If true, enables datagram support for the session. */
   enableDatagrams?: boolean
+  /**
+   * Which transport to open. `auto`, the default, uses WebTransport when the runtime has
+   * it and it connects within {@link MOQtailClientOptions.webTransportTimeoutMs},
+   * otherwise MoQ over WebSocket (QMux), which also works where UDP is blocked. The
+   * relay needs its WebSocket listener turned on for that.
+   */
+  transport?: TransportMode
+  /** How long `auto` waits for WebTransport before trying WebSocket, in milliseconds. Defaults to 3000. */
+  webTransportTimeoutMs?: number
   /** The default {@link ObjectOrdering} of the session's subscriptions and fetches. Without one, objects pass through unordered. */
   ordering?: ObjectOrdering | 'none'
 }

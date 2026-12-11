@@ -41,6 +41,18 @@ bind: 0.0.0.0:4433
 
 The default, `[::]:4433`, accepts IPv4 and IPv6 on every interface. `0.0.0.0:4433` accepts IPv4 only, and `127.0.0.1:4433` only connections from the same machine. With another port, clients put it in their URL, as in `moqt://relay.example.com:8443`. The `--bind` flag sets the same value.
 
+## Accept WebSocket clients
+
+When clients can't reach the relay over UDP, as on networks that block it, or in runtimes without WebTransport, turn on MoQ over WebSocket. Set `websocket_bind` in `relay.yaml`:
+
+```yaml
+websocket_bind: '[::]:4433'
+```
+
+The relay then also listens on that TCP address, with the same certificate, and runs MoQ over [QMux](https://datatracker.ietf.org/doc/draft-ietf-quic-qmux/) on each WebSocket. TCP and UDP ports don't clash, so the address is usually the same as `bind`. Firewalls need that TCP port open too. At startup the relay logs `WebSocket (QMux) clients: wss://[::]:4433`.
+
+The `moqtail` package falls back to WebSocket by itself, as [Connect to a relay](/ts/client/connect#choose-the-transport) shows. The Rust CLI client takes `--transport websocket`. Unset, the default, leaves WebSocket off.
+
 ## Keep more or less in the cache
 
 When subscribers fetch further back than the cache reaches, or the relay should use less memory, set the cache keys in `relay.yaml`:

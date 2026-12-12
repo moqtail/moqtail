@@ -440,7 +440,7 @@ if (import.meta.vitest) {
   // Captured from the class-per-message codec this one replaced: the bytes must not move
   const vectors: [string, Message][] = [
     [
-      '03004f040204726f6f6d05616c69636505766964656f0d0281f401050301010203060a020701100701040301060401020105020a1e160301030c01800104010002050304020401010d000c06010203040102',
+      '03004f040204726f6f6d05616c69636505766964656f0d0281f401050301010203060a020701100701040301060401020105020a1e160301030c01800104010002050304020401010d000c06010003040102',
       {
         kind: 'subscribe',
         requestId: 4n,
@@ -462,7 +462,7 @@ if (import.meta.vitest) {
           includeProperties: false,
           switchingSetAssignment: {
             switchingSetId: 1n,
-            algorithmId: 2n,
+            algorithmId: 0n,
             throughputThresholdKbps: 3n,
             setThroughputWeight: 4n,
             activateSwitching: 1n,

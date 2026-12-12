@@ -15,13 +15,13 @@
 //! Writing a subscription's Objects onto its QUIC streams: opening, writing, closing, resetting.
 
 use super::{DEFAULT_PUBLISHER_PRIORITY, Subscription};
+use crate::server::session::client::SendStream;
 use crate::server::stream_id::{SendStreamKey, StreamId};
 use crate::server::utils;
 use anyhow::Result;
 use bytes::Bytes;
 use moqtail::model::data::object::Object;
 use moqtail::model::error::StreamResetCode;
-use moqtail::transport::connection::TransportSendStream;
 use moqtail::transport::data_stream_handler::HeaderInfo;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -76,7 +76,7 @@ impl Subscription {
   pub(super) async fn handle_header(
     &self,
     header_info: HeaderInfo,
-  ) -> Result<(StreamId, Arc<Mutex<TransportSendStream>>)> {
+  ) -> Result<(StreamId, Arc<Mutex<SendStream>>)> {
     // Handle the header information
     trace!("Handling header: {:?}", header_info);
     let stream_id = self.get_stream_id(&header_info);
@@ -148,7 +148,7 @@ impl Subscription {
     object: &Object,
     previous_object_id: Option<u64>,
     stream_id: &StreamId,
-    send_stream: Arc<Mutex<TransportSendStream>>,
+    send_stream: Arc<Mutex<SendStream>>,
   ) -> Result<()> {
     trace!(
       "Handling object relay_track_id={} location: {:?} stream_id={} diff_ms={}",

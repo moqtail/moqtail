@@ -70,16 +70,44 @@ export interface SwitchFrom {
   readonly publishDone: boolean
 }
 
-/** @public SWITCHING_SET_ASSIGNMENT (SSTS 5.1): the switching set a track belongs to. */
-export interface SwitchingSetAssignment {
+/** @public The fields of SWITCHING_SET_ASSIGNMENT (SSTS 5.1) that every algorithm carries. */
+export interface SwitchingSetAssignmentBase {
   readonly switchingSetId: bigint
-  readonly algorithmId: bigint
   readonly throughputThresholdKbps: bigint
   /** 1 to 10. */
   readonly setThroughputWeight: bigint
   readonly activateSwitching: bigint
   readonly setRank: number
 }
+
+/** @public Algorithm 0, the draft's default allocation. Its serialization is fixed, so it has no options. */
+export interface DefaultSstsAlgorithm {
+  readonly algorithmId: 0n
+}
+
+/**
+ * @public Backpressure, MOQtail's tier walk driven by the stream depth at the quality being delivered.
+ * An option left out takes the relay operator's value.
+ */
+export interface BackpressureSstsAlgorithm {
+  readonly algorithmId: 0xff04n
+  /** How long the subscriber holds a group stream before the relay may discard it, in ms; 0 offers no budget. */
+  readonly subscriberBufferMs?: bigint
+  /** The risk taken per clean group, in percent; 0 is the publisher default, above 100 is clamped. */
+  readonly rhoPct?: bigint
+  /** The fewest clean groups before an upshift; 0 is the default floor of two. */
+  readonly uMin?: bigint
+  /** The most clean groups an upshift waits for; 0 is unbounded. */
+  readonly uMax?: bigint
+  /** Whether a downshift re-sends the newest group it overtook at the new rung. */
+  readonly retroactiveSupersede?: boolean
+}
+
+/** @public An SSTS algorithm and its options, keyed by `algorithmId`. */
+export type SstsAlgorithm = DefaultSstsAlgorithm | BackpressureSstsAlgorithm
+
+/** @public SWITCHING_SET_ASSIGNMENT (SSTS 5.1): the switching set a track belongs to, and its algorithm. */
+export type SwitchingSetAssignment = SwitchingSetAssignmentBase & SstsAlgorithm
 
 /** @public AUTHORIZATION TOKEN (moqt-22 §9.2.1.1), by alias type. */
 export type AuthorizationToken =

@@ -16,8 +16,8 @@
 
 /**
  * Valibot schemas of the MSF catalog (MSF 5.1, 5.2, 5.3) with the CMSF track fields
- * (CMSF 3.5.2). Unknown fields are kept. Encryption and content protection fields
- * (MSF 5.2.39 to 5.2.42, CMSF 5.1) stay untyped extra fields.
+ * (CMSF 3.7). Unknown fields are kept. Encryption and content protection fields
+ * (MSF 5.2.39 to 5.2.42, CMSF 5.2) stay untyped extra fields.
  */
 
 import * as v from 'valibot'
@@ -42,8 +42,12 @@ function keyValues(s: string): Record<string, string> {
   return record
 }
 
-// Keys each packaging defines for packagingMetadata (MSF 5.2.5); others are ignored
-const PACKAGING_METADATA_KEYS: Record<string, readonly string[]> = { loc: ['streamMapping'], locmaf: ['version'] }
+// Keys each packaging defines for packagingMetadata (MSF 5.2.5, CMSF 3.7.3); others are ignored
+const PACKAGING_METADATA_KEYS: Record<string, readonly string[]> = {
+  loc: ['streamMapping'],
+  cmaf: ['streamMapping'],
+  locmaf: ['version'],
+}
 
 const definedKeys = (packaging: string, record: Record<string, string>) =>
   Object.fromEntries(Object.entries(record).filter(([key]) => PACKAGING_METADATA_KEYS[packaging]?.includes(key)))
@@ -61,19 +65,33 @@ const TemplateSchema = v.pipe(
   })),
 )
 
-// MSF 5.2.4.1: fields required beyond namespace, name, packaging, and isLive
-const REQUIRED_FIELDS: Record<string, readonly string[]> = {
-  'loc/audio': ['codec', 'samplerate', 'channelConfig'],
-  'loc/video': ['codec', 'framerate'],
-  'loc/audiodescription': ['codec', 'samplerate', 'channelConfig', 'lang'],
-  'loc/signlanguage': ['codec', 'framerate'],
-  'eventtimeline/eventtimeline': ['eventType'],
+// Fields required beyond namespace, name, packaging and isLive, per packaging and role
+// (MSF 5.2.4.1, CMSF 3.7.2). Those under `*` apply to every role of the packaging.
+const REQUIRED_FIELDS: Record<string, Record<string, readonly string[]>> = {
+  loc: {
+    audio: ['codec', 'samplerate', 'channelConfig'],
+    video: ['codec', 'framerate'],
+    audiodescription: ['codec', 'samplerate', 'channelConfig', 'lang'],
+    signlanguage: ['codec', 'framerate'],
+  },
+  cmaf: {
+    '*': ['initRef'],
+    audio: ['codec', 'bitrate', 'samplerate', 'channelConfig'],
+    video: ['codec', 'bitrate', 'framerate'],
+    audiodescription: ['codec', 'samplerate', 'channelConfig', 'lang'],
+    signlanguage: ['codec', 'framerate'],
+  },
+  eventtimeline: { eventtimeline: ['eventType'] },
 }
 
-const missingFields = (track: Record<string, unknown>) =>
-  (REQUIRED_FIELDS[`${track['packaging']}/${track['role']}`] ?? []).filter((field) => track[field] === undefined)
+function missingFields(track: Record<string, unknown>): string[] {
+  const byRole = REQUIRED_FIELDS[String(track['packaging'])] ?? {}
+  const required = [...(byRole[String(track['role'])] ?? []), ...(byRole['*'] ?? [])]
 
-/** The fields of a track object (MSF 5.2, CMSF 3.5.2), unknown ones kept. */
+  return required.filter((field) => track[field] === undefined)
+}
+
+/** The fields of a track object (MSF 5.2, CMSF 3.7), unknown ones kept. */
 const TrackFields = v.looseObject({
   namespace: v.optional(v.pipe(v.string(), v.transform(splitNamespace))),
   name: v.string(),
@@ -121,11 +139,12 @@ const TrackFields = v.looseObject({
   keyframeSpacing: v.optional(v.pipe(int, v.minValue(1))),
   maxGrpSapStartingType: v.optional(int),
   maxObjSapStartingType: v.optional(int),
+  emsg: v.optional(v.array(v.looseObject({ schemeIdUri: v.string(), value: v.optional(v.string()) }))),
 })
 
 type TrackFields = v.InferOutput<typeof TrackFields>
 
-/** The track fields MSF 5.2 and CMSF 3.5.2 define; any other field is an extra field. */
+/** The track fields MSF 5.2 and CMSF 3.7 define; any other field is an extra field. */
 export const TRACK_FIELD_NAMES: readonly string[] = Object.keys(TrackFields.entries)
 
 /**
@@ -138,7 +157,8 @@ const trackSchema = (catalogNamespace: Tuple) =>
     TrackFields,
     v.check(
       (track) => missingFields(track).length === 0,
-      (issue) => `missing ${missingFields(issue.input as Record<string, unknown>).join(', ')} (MSF 5.2.4.1)`,
+      (issue) =>
+        `missing ${missingFields(issue.input as Record<string, unknown>).join(', ')} (MSF 5.2.4.1, CMSF 3.7.2)`,
     ),
     v.check(
       (track) => (track.packaging === 'eventtimeline') === (track.eventType !== undefined),
@@ -233,6 +253,7 @@ if (import.meta.vitest) {
   const namespace = Tuple.fromUtf8Path('live')
   const TrackSchema = trackSchema(namespace)
   const video = { name: 'v', packaging: 'loc', role: 'video', isLive: true, codec: 'av01', framerate: 30 }
+  const cmafVideo = { ...video, packaging: 'cmaf', bitrate: 1_000_000, initRef: 'init' }
   const issue = (input: unknown) => {
     const result = v.safeParse(TrackSchema, input)
     return result.success ? undefined : v.summarize(result.issues)
@@ -260,20 +281,32 @@ if (import.meta.vitest) {
         deltaWallclock: 2002,
       })
 
-      const other = v.parse(TrackSchema, { ...video, packaging: 'cmaf', namespace: 'a/b', packagingMetadata: 'x=1' })
+      const other = v.parse(TrackSchema, { ...video, namespace: 'a/b', packagingMetadata: 'x=1' })
       expect(other.namespace.fields.map((f) => f.toUtf8())).toEqual(['a', 'b'])
       expect(other.packagingMetadata).toEqual({})
 
+      const cmaf = v.parse(TrackSchema, { ...cmafVideo, packagingMetadata: 'streamMapping=object;x=1' })
+      expect(cmaf.packagingMetadata).toEqual({ streamMapping: 'object' })
+
       const locmaf = v.parse(TrackSchema, { ...video, packaging: 'locmaf', packagingMetadata: 'version=0.4;x=1' })
       expect(locmaf.packagingMetadata).toEqual({ version: '0.4' })
+
+      const emsg = [
+        { schemeIdUri: 'urn:scte:scte35:2013:bin' },
+        { schemeIdUri: 'https://aomedia.org/emsg/ID3', value: '' },
+      ]
+      expect(v.parse(TrackSchema, { ...cmafVideo, emsg }).emsg).toEqual(emsg)
+      expect(issue({ ...cmafVideo, emsg: [{ value: 'x' }] })).toMatch(/schemeIdUri/)
     })
 
-    test('requires the MSF 5.2.4.1 fields per (packaging, role)', () => {
+    test('requires the MSF 5.2.4.1 and CMSF 3.7.2 fields per (packaging, role)', () => {
       expect(issue(video)).toBeUndefined()
       expect(issue({ ...video, framerate: undefined })).toMatch(/missing framerate/)
       expect(issue({ ...video, role: 'audio' })).toMatch(/missing samplerate, channelConfig/)
       expect(issue({ name: 'e', packaging: 'eventtimeline', role: 'eventtimeline', isLive: true })).toMatch(/eventType/)
-      expect(issue({ ...video, packaging: 'cmaf', codec: undefined })).toBeUndefined()
+      expect(issue(cmafVideo)).toBeUndefined()
+      expect(issue({ ...cmafVideo, bitrate: undefined, initRef: undefined })).toMatch(/missing bitrate, initRef/)
+      expect(issue({ name: 's', packaging: 'cmaf', role: 'subtitle', isLive: true })).toMatch(/missing initRef/)
       expect(issue({ ...video, isLive: undefined })).toMatch(/isLive/)
     })
 

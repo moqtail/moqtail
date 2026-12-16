@@ -34,7 +34,7 @@ export type Catalog = v.InferOutput<CatalogSchema> & {
 
 /**
  * @public
- * A parsed catalog track. Field names follow MSF 5.2 and CMSF 3.5.2, unknown fields are kept.
+ * A parsed catalog track. Field names follow MSF 5.2 and CMSF 3.7, unknown fields are kept.
  * `nameBytes` and `namespace` are the MOQT bytes (MSF 11.2), the namespace inherited from the
  * catalog track when the track has none, and `init` is resolved from `initRef`.
  */

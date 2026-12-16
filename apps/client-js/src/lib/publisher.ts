@@ -387,7 +387,7 @@ export class Publisher {
 
     const ready = [...this.videoTracks].filter(([, state]) => state.initData);
     const catalog: CatalogJson = {
-      version: 'draft-01',
+      version: 'draft-02',
       generatedAt: Date.now(),
       ...(isComplete && { isComplete: true }),
       tracks: ready.map(([kind, { config }]) => ({

@@ -102,7 +102,7 @@ if (import.meta.vitest) {
   const { describe, test, expect } = import.meta.vitest
   const { Tuple } = await import('@/model/common/tuple')
   const ctx: ParseContext = { namespace: Tuple.fromUtf8Path('live'), variables: {} }
-  const video = { name: 'v', packaging: 'cmaf', role: 'video', isLive: true }
+  const video = { name: 'v', packaging: 'loc', role: 'video', isLive: true, codec: 'av01', framerate: 30 }
   const bytes = (json: unknown) => new TextEncoder().encode(JSON.stringify(json))
   const parse = (catalog: Record<string, unknown>) => parseCatalog(bytes({ version: 'draft-01', ...catalog }), ctx)
 

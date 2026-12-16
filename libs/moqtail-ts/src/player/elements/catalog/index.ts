@@ -57,17 +57,24 @@ if (import.meta.vitest) {
   type MediaSourceOptions = import('@/player/element/interfaces').MediaSourceOptions
 
   const bytes = (json: unknown) => new TextEncoder().encode(typeof json === 'string' ? json : JSON.stringify(json))
+  // The fields CMSF 3.7.2 requires of each role
+  const ROLE_FIELDS: Record<string, Record<string, unknown>> = {
+    video: { codec: 'avc1.64001f', bitrate: 1, framerate: 30, altGroup: 1 },
+    audio: { codec: 'mp4a.40.2', bitrate: 1, samplerate: 48_000, channelConfig: '2' },
+  }
   const track = (name: string, role: string, extra: Record<string, unknown> = {}) => ({
     name,
     packaging: 'cmaf',
     role,
     isLive: true,
-    ...(role === 'video' && { altGroup: 1 }),
+    initRef: 'init',
+    ...ROLE_FIELDS[role],
     ...extra,
   })
   const catalog = (tracks: unknown[], extra: Record<string, unknown> = {}) => ({
     version: 'draft-01',
     tracks,
+    initDataList: [{ id: 'init', type: 'inline', data: btoa('init') }],
     ...extra,
   })
   const delta = (op: string, ...tracks: unknown[]) => ({ generatedAt: 1, deltaUpdate: [{ op, tracks }] })
@@ -254,7 +261,7 @@ if (import.meta.vitest) {
         5,
       ])
       expect(c.catalog().json?.tracks.map((t) => [t.name, t.bitrate])).toEqual([
-        ['v1', undefined],
+        ['v1', 1],
         ['v2', 5],
       ])
       expect(c.log.slice(3)).toEqual(['v1 ← v1,v2', 'v1 ← v1,v2'])

@@ -1,5 +1,5 @@
 ---
-description: Why MOQtail speaks MOQT over both WebTransport and raw QUIC, and how one relay port serves both.
+description: Why MOQtail speaks MOQT over WebTransport, raw QUIC and WebSocket, and how one relay port serves them.
 ---
 
 # Transports
@@ -13,6 +13,12 @@ MOQT runs on QUIC. It needs what QUIC offers: many independent streams, so a los
 **Raw QUIC** puts MOQT straight on a QUIC connection, with `moqt-22` as the TLS ALPN. Native applications use it: the Rust CLI client can, and relays use it to talk to each other in a [relay mesh](/relay/clustering). There is no HTTP layer to set up.
 
 On top of either one, MOQT behaves the same: the same control messages, the same objects, the same priorities.
+
+## When UDP is blocked
+
+Some networks drop UDP, and some runtimes have no WebTransport. For those, MOQtail also runs MOQT over a WebSocket on TCP. [QMux](https://datatracker.ietf.org/doc/draft-ietf-quic-qmux/) carries QUIC's stream, flow control and datagram frames over the WebSocket, so MOQT above it sees the same streams and datagrams as over QUIC. The `moqtail` package falls back to it when WebTransport can't connect. The relay accepts it on a TCP port, usually the same number as its UDP port, once [`websocket_bind`](/relay/configure#accept-websocket-clients) is set.
+
+TCP delivers bytes in order, so one lost packet holds up every stream behind it, and datagrams arrive reliably, however late. WebSocket is the fallback, not the default.
 
 ## One port for both
 
@@ -33,9 +39,9 @@ Both use TLS 1.3. The relay also offers the post-quantum key exchange X25519MLKE
 
 A `moqt://` URL names a MOQT endpoint without fixing the transport. Each client maps it to a transport it can use:
 
-- The `moqtail` package turns `moqt://host:port/path` into `https://host:port/path` and opens a WebTransport session there. Without a port it uses 443. An `https://` URL is used as it is.
+- The `moqtail` package turns `moqt://host:port/path` into `https://host:port/path` and opens a WebTransport session there. Without a port it uses 443. An `https://` URL is used as it is. Its WebSocket fallback opens the same URL as `wss://`.
 - Over WebTransport, the authority and path travel in the HTTP CONNECT request. Raw QUIC has no HTTP layer, so a client sends them as parameters of CLIENT_SETUP instead.
-- The Rust CLI client takes the transport as an option, `--transport web-transport` or `--transport quic`.
+- The Rust CLI client takes the transport as an option: `--transport web-transport`, `--transport quic` or `--transport websocket`.
 - A relay dials its mesh peers over raw QUIC.
 
 [MSF URLs](/ts/reference/msf-url), which the player takes, are `moqt://` URLs with a fragment that names the track to play.

@@ -20,6 +20,7 @@ import type { DataHeaderEvent } from '@/client/data_event'
 import type { FetchPublication } from '@/client/publication/fetch'
 import type { PublishPublication } from '@/client/publication/publish'
 import type { SubscribePublication } from '@/client/publication/subscribe'
+import type { MoqtTransport } from '@/client/qmux/transport'
 import type { SubscribeRequest } from '@/client/request/subscribe'
 import type { Track } from '@/client/track/track'
 import {
@@ -161,8 +162,13 @@ export class MOQtailClient extends Emitter<ClientEvents> {
   readonly aliasFullTrackNameMap: Map<bigint, FullTrackName> = new Map()
   readonly #session: Session
 
-  /** Underlying WebTransport session (set by {@link MOQtailClient.init}). */
-  webTransport!: WebTransport
+  /**
+   * Underlying session (set by {@link MOQtailClient.init}): a `WebTransport`, or a QMux
+   * session over WebSocket with the same members.
+   */
+  webTransport!: MoqtTransport
+  /** Which transport {@link MOQtailClient.init} opened. */
+  transportKind: 'webtransport' | 'websocket' | undefined
   /** Outgoing / incoming control message stream pair. */
   controlStream!: ControlStream
   /** Timeout (ms) applied to reading incoming data streams; undefined =\> no explicit timeout. */

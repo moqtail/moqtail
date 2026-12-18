@@ -18,6 +18,7 @@
  * SWMA's rule, apart from the player. Each estimate is one event: `SIGNALS` estimates above the
  * up band, or below the down band, within `SIGNAL_WINDOW` s since the last switch move the
  * rendition. `SKIPS` skipped groups within `CONGESTION_WINDOW` s drop to the lowest rendition.
+ * The demo's windows assume 1 s groups; with longer groups they stretch to fit as many groups.
  *
  * Two changes from the moq-vs-dash demo the rule comes from. When no lower rendition fits within
  * the estimate over the down band, the demo holds the current one; this rule goes to the lowest,
@@ -49,6 +50,8 @@ const COOL_OFF = 15
 const STARTUP = 5
 const SKIPS = 5
 const CONGESTION_WINDOW = 5
+/** Keyframes kept to find the group interval. */
+const KEYFRAMES = 4
 
 /** The mean of the last `size` values within 2 sample deviations of their mean; NaN for one value. */
 export class SlidingAverage {
@@ -85,6 +88,7 @@ export class SwmaRule {
   #startedAt = NaN
   #switchedAt = -Infinity
   #signals: { at: number; kind: 'high' | 'low' | 'skip' }[] = []
+  #keyframes: number[] = []
 
   constructor(up: number, down: number) {
     this.#up = up
@@ -99,7 +103,7 @@ export class SwmaRule {
   /** One throughput sample while `current` plays; returns the move it calls for. */
   sample(bps: number, at: number, ladder: readonly number[], current: number): Move | undefined {
     this.#estimate = this.#average.next(bps)
-    if (Number.isNaN(this.#startedAt)) this.#startedAt = at
+    this.#keyframe(at)
     if (at - this.#startedAt < STARTUP) return undefined
 
     if (this.#estimate > current * this.#up) {
@@ -122,7 +126,7 @@ export class SwmaRule {
 
   /** A keyframe that arrived in one read while `current` plays: a high signal without an estimate. */
   fast(at: number, ladder: readonly number[], current: number): Move | undefined {
-    if (Number.isNaN(this.#startedAt)) this.#startedAt = at
+    this.#keyframe(at)
     if (at - this.#startedAt < STARTUP || at - this.#switchedAt < COOL_OFF) return undefined
     if (this.#signal(at, 'high') < SIGNALS) return undefined
 
@@ -147,12 +151,25 @@ export class SwmaRule {
     this.#switchedAt = at
   }
 
+  #keyframe(at: number): void {
+    if (Number.isNaN(this.#startedAt)) this.#startedAt = at
+    this.#keyframes.push(at)
+    if (this.#keyframes.length > KEYFRAMES) this.#keyframes.shift()
+  }
+
   /** Records a signal and returns how many of its kind fell within their window since the last switch. */
   #signal(at: number, kind: 'high' | 'low' | 'skip'): number {
-    const window = kind === 'skip' ? CONGESTION_WINDOW : SIGNAL_WINDOW
-    this.#signals = this.#signals.filter((s) => at - s.at < window && s.at >= this.#switchedAt)
+    this.#signals = this.#signals.filter((s) => at - s.at < this.#window(s.kind) && s.at >= this.#switchedAt)
     this.#signals.push({ at, kind })
     return this.#signals.filter((s) => s.kind === kind).length
+  }
+
+  /** The demo's window, or room for its count of groups and half one more when groups are longer. */
+  #window(kind: 'high' | 'low' | 'skip'): number {
+    const [window, count] = kind === 'skip' ? [CONGESTION_WINDOW, SKIPS] : [SIGNAL_WINDOW, SIGNALS]
+    const keyframes = this.#keyframes
+    const interval = Math.max(0, ...keyframes.slice(1).map((at, i) => at - keyframes[i]!))
+    return Math.max(window, (count + 0.5) * interval)
   }
 }
 
@@ -241,6 +258,14 @@ if (import.meta.vitest) {
       const moves = [0, 5, 6, 7].map((at) => rule.fast(at, LADDER, 500_000))
       expect(moves).toEqual([undefined, undefined, undefined, { target: 1_000_000, cause: 'fast' }])
       expect(rule.fast(8, LADDER, 4_000_000)).toBeUndefined()
+    })
+
+    test('with 2.5 s groups the windows stretch, so three estimates 5 s apart still move it', () => {
+      const rule = new SwmaRule(UP, DOWN)
+      const moves = [0, 2.5, 5, 7.5, 10].map((at, i) =>
+        rule.sample(5_000_000 * (i % 2 ? 0.99 : 1.01), at, LADDER, 500_000),
+      )
+      expect(moves).toEqual([undefined, undefined, undefined, undefined, { target: 2_000_000, cause: 'estimate' }])
     })
 
     test('five skipped groups within 5 s drop to the lowest rendition and void the estimate', () => {

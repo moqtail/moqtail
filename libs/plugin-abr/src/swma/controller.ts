@@ -55,7 +55,6 @@ interface Ladder {
 interface Session {
   player: MOQtailPlayer
   rule: SwmaRule
-  started: boolean
   /** The rendition last asked for, until it plays. */
   requested: string | undefined
   stop: () => void
@@ -70,6 +69,8 @@ export class SwmaAbrController implements AbrController {
   readonly #up: number
   readonly #down: number
   readonly #onDecision: ((decision: SwmaDecision) => void) | undefined
+  /** Only the first attach starts at the lowest rendition: a later one, say after a pick by hand, keeps what plays. */
+  #started = false
   #session: Session | undefined
 
   constructor(up: number, down: number, onDecision?: (decision: SwmaDecision) => void) {
@@ -83,7 +84,6 @@ export class SwmaAbrController implements AbrController {
     const session: Session = {
       player,
       rule: new SwmaRule(this.#up, this.#down),
-      started: false,
       requested: undefined,
       stop: () => {},
     }
@@ -160,9 +160,9 @@ export class SwmaAbrController implements AbrController {
     const ladder = videoLadder(session.player)
     if (!ladder) return undefined
     if (session.requested === ladder.playing.id) session.requested = undefined
-    if (session.started) return ladder
+    if (this.#started) return ladder
 
-    session.started = true
+    this.#started = true
     this.#switch(session, ladder, ladder.renditions[0]!, 'start')
     return ladder
   }

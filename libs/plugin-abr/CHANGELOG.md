@@ -1,5 +1,11 @@
 # @moqtail/plugin-abr
 
+## 0.18.1
+
+### Patch Changes
+
+- [`7375d61`](https://github.com/moqtail/moqtail/commit/7375d616402f2aea237ed4adecc54ea0b4e4d518) Thanks [@DenizUgur](https://github.com/DenizUgur)! - Published from CI with an npm provenance statement. 0.18.0 was published by hand and has none.
+
 ## 0.18.0
 
 ### Minor Changes

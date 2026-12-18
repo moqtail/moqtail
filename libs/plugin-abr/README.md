@@ -2,10 +2,11 @@
 
 ABR controllers for the MOQtail player. Each picks the video rendition of live streams.
 
-| Entry                    | Exports                                                           |
-| ------------------------ | ----------------------------------------------------------------- |
-| `@moqtail/plugin-abr`    | every controller below, and `abr()`: the default, `mlAbr()` today |
-| `@moqtail/plugin-abr/ml` | `mlAbr()` and `MlAbrController`, the neural network controller    |
+| Entry                      | Exports                                                           |
+| -------------------------- | ----------------------------------------------------------------- |
+| `@moqtail/plugin-abr`      | every controller below, and `abr()`: the default, `mlAbr()` today |
+| `@moqtail/plugin-abr/ml`   | `mlAbr()` and `MlAbrController`, the neural network controller    |
+| `@moqtail/plugin-abr/swma` | `swmaAbr()` and `SwmaAbrController`, a throughput rule            |
 
 ```ts
 import { abr } from '@moqtail/plugin-abr'
@@ -94,3 +95,8 @@ hash of the feature names, then int4 weights with f16 scales per layer, optional
 compressed. A model trained on another feature list is rejected at load. If the model doesn't
 load, ABR stays idle. Changing `features()` or the feature list means training a new model and
 bumping `FEATURES_VERSION`. `model.ts` is generated.
+
+## SWMA controller (`src/swma`)
+
+A throughput rule: it times each group's keyframe and moves when three estimates clear its bands.
+`rule.ts` holds the rule apart from the player. [How `swmaAbr()` decides](https://docs.moqtail.dev/ts/player/abr#how-swmaabr-decides) gives the full rule.

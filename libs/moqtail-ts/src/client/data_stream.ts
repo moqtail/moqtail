@@ -226,6 +226,10 @@ export class RecvStream {
     try {
       let previousObjectId: bigint | undefined = undefined
       let fetchPrevCtx: FetchObjectContext | undefined = undefined
+      // Where the next object's bytes began: the read that brought them, and how many it brought
+      let lastReadAt = performance.now()
+      let firstReadAt = lastReadAt
+      let firstReadBytes = this.#internalBuffer.remaining
       while (true) {
         // Try to parse an object from buffer
         if (this.#internalBuffer.remaining > 0) {
@@ -249,10 +253,17 @@ export class RecvStream {
               this.header.resolveSubgroupId(object.objectId)
               previousObjectId = object.objectId
             }
+            const laterBytes = this.#internalBuffer.offset - firstReadBytes
             this.#internalBuffer.commit()
+
+            // The next object's first bytes, if any, came with the last read
+            const spread = laterBytes > 0 ? { firstReadAt, laterBytes } : undefined
+            firstReadAt = lastReadAt
+            firstReadBytes = this.#internalBuffer.remaining
+
             controller.enqueue(object)
             this.#events?.emit('datareceived', object)
-            this.#reporter.object(this.header, object)
+            this.#reporter.object(this.header, object, spread)
             continue
           } catch (e) {
             if (e instanceof NotEnoughBytesError) {
@@ -305,6 +316,12 @@ export class RecvStream {
           break
         }
         if (value) {
+          lastReadAt = performance.now()
+          if (this.#internalBuffer.remaining === 0) {
+            firstReadAt = lastReadAt
+            firstReadBytes = value.length
+          }
+
           this.#internalBuffer.putBytes(value)
         }
       }
@@ -559,6 +576,27 @@ if (import.meta.vitest) {
         expect(events[3]).toMatchObject({ reason: 'fin' })
       }
       expect(sent[0]!.streamId).not.toBe(received[0]!.streamId)
+    })
+
+    test('spread an incoming object only over the reads after its first', async () => {
+      const header = Header.newSubgroup(SubgroupHeaderType.fromProperties(false, 0, false), 1n, 0n, 0, 0)
+      const first = SubgroupObject.newWithPayload(1, null, new Uint8Array(10)).serialize(undefined, header.type)
+      const second = SubgroupObject.newWithPayload(2, null, new Uint8Array(40)).serialize(1n, header.type)
+      const [head, tail] = [second.toUint8Array().slice(0, 3), second.toUint8Array().slice(3)]
+      const chunks = [new Uint8Array([...header.serialize().toUint8Array(), ...first.toUint8Array(), ...head]), tail]
+      const readable = new ReadableStream<Uint8Array>({
+        pull: (controller) => {
+          const chunk = chunks.shift()
+          if (chunk) controller.enqueue(chunk)
+          else controller.close()
+        },
+      })
+      const received = observe()
+      await drain(await RecvStream.new(readable, undefined, received.emitter))
+
+      const objects = received.events.filter((e) => e.kind === 'object')
+      expect(objects[0]).not.toHaveProperty('spread')
+      expect(objects[1]).toMatchObject({ objectId: 2n, spread: { laterBytes: tail.length } })
     })
 
     test('carry the LOC Timestamp and a monotonic local time', async () => {

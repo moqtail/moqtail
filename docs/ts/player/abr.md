@@ -30,9 +30,10 @@ await player.start()
 
 `abr()` is the default controller: the one that performs best, which can change between releases. To keep one controller, import its plugin from its own entry point:
 
-| Plugin    | From                     | Controller                                                        |
-| --------- | ------------------------ | ----------------------------------------------------------------- |
-| `mlAbr()` | `@moqtail/plugin-abr/ml` | A small neural network, described below. `abr()` is this one now. |
+| Plugin      | From                       | Controller                                                        |
+| ----------- | -------------------------- | ----------------------------------------------------------------- |
+| `mlAbr()`   | `@moqtail/plugin-abr/ml`   | A small neural network, described below. `abr()` is this one now. |
+| `swmaAbr()` | `@moqtail/plugin-abr/swma` | SWMA, a throughput rule, described below.                         |
 
 ```ts
 import { mlAbr } from '@moqtail/plugin-abr/ml'
@@ -87,6 +88,53 @@ const player = new MOQtailPlayer({
 ```
 
 A decision also carries `switchedTo`, the index in `observation.ladder` it switched to, and `probeResult`, on the tick a probe ended.
+
+## How `swmaAbr()` decides
+
+SWMA measures the link on the first object of each group, the keyframe, and moves on the average of the last two measurements:
+
+```ts
+import { swmaAbr } from '@moqtail/plugin-abr/swma'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
+
+const player = new MOQtailPlayer({ plugins: [liveBuffer(), swmaAbr()] })
+```
+
+- **Start.** It switches to the lowest rendition when it first attaches, and climbs from there. A later attach, as after a rendition picked by hand is released, keeps the rendition playing. It makes no other move for the first 5 s of measurements.
+- **Measure.** A keyframe that arrives over more than one read is a sample: its bytes after the first read over the time they took. The estimate is the mean of the last two samples. A keyframe that arrives in one read can't be timed. When it is large enough to take more than 50 ms at `up` times the playing bitrate, it counts as a high estimate without a value: a link that slow would have spread it over reads, even behind a long task on the main thread.
+- **Up** when three estimates within 5 s are above `up` times the playing bitrate. It goes to the highest rendition the estimate covers `up` times, or one rendition up when the third is a keyframe in one read. After any switch, it waits 15 s before the next up.
+- **Down** when three estimates within 5 s are below `down` times the playing bitrate. It goes to the highest lower rendition the estimate covers `down` times, or to the lowest when none fits. A down doesn't wait for the 15 s after a switch.
+- **Congestion.** Five groups the player stops waiting for within 5 s send it to the lowest rendition and reset the estimate.
+
+The 5 s windows suit groups of 1 s. With longer groups, a window stretches to three and a half group intervals for the estimates, and five and a half for skipped groups.
+
+`swmaAbr()` takes these options:
+
+| Option       | Default | Effect                                                                                                     |
+| ------------ | ------- | ---------------------------------------------------------------------------------------------------------- |
+| `up`         | `1.8`   | The up band: a multiple of the playing bitrate the estimate must exceed.                                   |
+| `down`       | `1.2`   | The down band: a multiple of the playing bitrate the estimate must fall below. Above 0 and less than `up`. |
+| `onDecision` | none    | Called on every sample and every skipped group, with the action, the estimate and the bitrate playing.     |
+
+Bands that break `0 < down < up` are a `TypeError` when the player is created.
+
+To log each switch:
+
+```ts
+import { swmaAbr } from '@moqtail/plugin-abr/swma'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
+
+const player = new MOQtailPlayer({
+  plugins: [
+    liveBuffer(),
+    swmaAbr({
+      onDecision: ({ action, cause, estimate, playing, switchedTo }) => {
+        if (action !== 'stay') console.log(action, cause, { estimate, playing, switchedTo })
+      },
+    }),
+  ],
+})
+```
 
 ## Follow rendition changes
 
@@ -194,6 +242,7 @@ On `<moqtail-video>`, set `config.plugins` to the same list.
 
 - [`@moqtail/plugin-abr`](/ts/api/plugin-abr/index/)
 - [`mlAbr`](/ts/api/plugin-abr/ml/variables/mlAbr), [`MlAbrConfig`](/ts/api/plugin-abr/ml/interfaces/MlAbrConfig), [`Decision`](/ts/api/plugin-abr/ml/interfaces/Decision) and [`Observation`](/ts/api/plugin-abr/ml/interfaces/Observation)
+- [`swmaAbr`](/ts/api/plugin-abr/swma/variables/swmaAbr), [`SwmaAbrConfig`](/ts/api/plugin-abr/swma/interfaces/SwmaAbrConfig) and [`SwmaDecision`](/ts/api/plugin-abr/swma/interfaces/SwmaDecision)
 - [`MediaSourceElement`](/ts/api/player/interfaces/MediaSourceElement) and [`Rendition`](/ts/api/player/interfaces/Rendition)
 - [`PlayerEvents`](/ts/api/player/interfaces/PlayerEvents)
 - [`ssts`](/ts/api/player/variables/ssts) and [`SstsConfig`](/ts/api/player/interfaces/SstsConfig)

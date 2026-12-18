@@ -15,11 +15,6 @@
  */
 
 /**
- * SWMA's rule, apart from the player. Each estimate is one event: `SIGNALS` estimates above the
- * up band, or below the down band, within `SIGNAL_WINDOW` s since the last switch move the
- * rendition. `SKIPS` skipped groups within `CONGESTION_WINDOW` s drop to the lowest rendition.
- * The demo's windows assume 1 s groups; with longer groups they stretch to fit as many groups.
- *
  * Two changes from the moq-vs-dash demo the rule comes from. When no lower rendition fits within
  * the estimate over the down band, the demo holds the current one; this rule goes to the lowest,
  * since a link below the lowest rendition times the band otherwise leaves the player stalling on
@@ -32,58 +27,29 @@
  * since it gives no estimate to pick a target from.
  */
 
-/** What the rule asks for: a bitrate from the ladder, and why. */
+/** `target` is a bitrate from the ladder. */
 export interface Move {
   target: number
   cause: 'estimate' | 'fast' | 'congestion'
 }
 
-/** Up when the estimate is over this times the playing bitrate. */
 export const UP = 1.8
-/** Down when the estimate is under this times the playing bitrate. */
 export const DOWN = 1.2
+export const SKIPS = 5
 
-const WINDOW = 2
 const SIGNALS = 3
 const SIGNAL_WINDOW = 5
 const COOL_OFF = 15
 const STARTUP = 5
-const SKIPS = 5
 const CONGESTION_WINDOW = 5
 /** Keyframes kept to find the group interval. */
 const KEYFRAMES = 4
 
-/** The mean of the last `size` values within 2 sample deviations of their mean; NaN for one value. */
-export class SlidingAverage {
-  readonly #size: number
-  #values: number[] = []
-
-  constructor(size: number) {
-    this.#size = size
-  }
-
-  next(value: number): number {
-    this.#values.push(value)
-    if (this.#values.length > this.#size) this.#values.shift()
-
-    const values = this.#values
-    const mean = values.reduce((a, b) => a + b, 0) / values.length
-    const deviation = Math.sqrt(values.reduce((sum, x) => sum + (x - mean) ** 2, 0) / (values.length - 1))
-    // One value has no deviation, so nothing is kept and the average is NaN, which no rule acts on
-    const kept = values.filter((x) => Math.abs(x - mean) < 2 * deviation && x > 0)
-    return kept.reduce((a, b) => a + b, 0) / kept.length
-  }
-
-  reset(): void {
-    this.#values = []
-  }
-}
-
-/** SWMA's state for one attachment. Times are in seconds, bitrates in bits per second. */
+/** Times in seconds, bitrates in bits per second. */
 export class SwmaRule {
   readonly #up: number
   readonly #down: number
-  readonly #average = new SlidingAverage(WINDOW)
+  #previous = NaN
   #estimate = NaN
   #startedAt = NaN
   #switchedAt = -Infinity
@@ -95,14 +61,14 @@ export class SwmaRule {
     this.#down = down
   }
 
-  /** The smoothed throughput, NaN until two samples agree. */
+  /** The mean of the last two samples, NaN until the second sample. */
   get estimate(): number {
     return this.#estimate
   }
 
-  /** One throughput sample while `current` plays; returns the move it calls for. */
   sample(bps: number, at: number, ladder: readonly number[], current: number): Move | undefined {
-    this.#estimate = this.#average.next(bps)
+    this.#estimate = (this.#previous + bps) / 2
+    this.#previous = bps
     this.#keyframe(at)
     if (at - this.#startedAt < STARTUP) return undefined
 
@@ -139,9 +105,9 @@ export class SwmaRule {
     if (Number.isNaN(this.#startedAt) || at - this.#startedAt < STARTUP) return undefined
     if (this.#signal(at, 'skip') < SKIPS) return undefined
 
-    // Congestion starts the cool-off whether or not the player moves, and voids the estimate
+    // Starts the cool-off even when already at the lowest
     this.#switchedAt = at
-    this.#average.reset()
+    this.#previous = NaN
     this.#estimate = NaN
     return { target: Math.min(...ladder), cause: 'congestion' }
   }
@@ -195,32 +161,27 @@ if (import.meta.vitest) {
   const { describe, test, expect } = import.meta.vitest
   const LADDER = [500_000, 1_000_000, 2_000_000, 4_000_000]
 
-  /**
-   * Feeds about `bps` once a second from `from` s while `current` plays; returns the first move and
-   * when. Equal samples have no deviation, so the filter keeps none of them: the samples vary by 1 %.
-   */
+  /** Feeds `bps` once a second from `from` s while `current` plays; returns the first move and when. */
   function feed(rule: SwmaRule, bps: number, from: number, to: number, current: number) {
     for (let at = from; at <= to; at++) {
-      const move = rule.sample(bps * (at % 2 === 0 ? 1.01 : 0.99), at, LADDER, current)
+      const move = rule.sample(bps, at, LADDER, current)
       if (move) return { at, ...move }
     }
     return undefined
   }
 
-  describe('SlidingAverage', () => {
-    test('one value has no average; two average; an outlier beyond 2 deviations is dropped', () => {
-      const average = new SlidingAverage(2)
-      expect(average.next(10)).toBeNaN()
-      expect(average.next(20)).toBe(15)
-
-      // Below 6 values none can lie 2 sample deviations out, so a window of 10 shows the filter
-      const wide = new SlidingAverage(10)
-      for (let i = 0; i < 9; i++) wide.next(10)
-      expect(wide.next(1000)).toBe(10)
-    })
-  })
-
   describe('SwmaRule', () => {
+    test('the estimate is the mean of the last two samples, equal ones included', () => {
+      const rule = new SwmaRule(UP, DOWN)
+      rule.sample(4_800_000, 0, LADDER, 500_000)
+      expect(rule.estimate).toBeNaN()
+
+      rule.sample(4_800_000, 1, LADDER, 500_000)
+      expect(rule.estimate).toBe(4_800_000)
+      rule.sample(1_000_000, 2, LADDER, 500_000)
+      expect(rule.estimate).toBe(2_900_000)
+    })
+
     test('waits out the startup, then goes up after three high estimates, to the highest rendition that fits', () => {
       const rule = new SwmaRule(UP, DOWN)
 
@@ -262,9 +223,7 @@ if (import.meta.vitest) {
 
     test('with 2.5 s groups the windows stretch, so three estimates 5 s apart still move it', () => {
       const rule = new SwmaRule(UP, DOWN)
-      const moves = [0, 2.5, 5, 7.5, 10].map((at, i) =>
-        rule.sample(5_000_000 * (i % 2 ? 0.99 : 1.01), at, LADDER, 500_000),
-      )
+      const moves = [0, 2.5, 5, 7.5, 10].map((at) => rule.sample(5_000_000, at, LADDER, 500_000))
       expect(moves).toEqual([undefined, undefined, undefined, undefined, { target: 2_000_000, cause: 'estimate' }])
     })
 

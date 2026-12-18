@@ -22,7 +22,6 @@ import {
   rangeAt,
   type AbrController,
   type MediaSinkElement,
-  type MediaSourceElement,
   type MOQtailPlayer,
   type PlayerState,
   type Rendition,
@@ -38,6 +37,7 @@ import {
   SHORT,
   type Observation,
 } from './features'
+import { seconds, videoLadder, videoSource, type Ladder } from '../ladder'
 import type { Policy } from './policy'
 import { planProbe, probeBytes, Prober, type ProbeTarget } from './probe'
 import { Signals } from './signals'
@@ -59,12 +59,6 @@ export interface Decision {
 export const TICK_MS = 500
 /** Seconds after a switch before the requested rendition follows the one playing. */
 const RESYNC = 4
-
-/** A player's video source and the renditions ABR may choose from, by bitrate. */
-interface Ladder {
-  source: MediaSourceElement
-  renditions: Rendition[]
-}
 
 /** Everything that lives as long as one attachment. */
 interface Session {
@@ -334,24 +328,4 @@ export class MlAbrController implements AbrController {
 
     return target
   }
-}
-
-/** The source with video renditions, else the one with the most renditions. */
-function videoSource(player: MOQtailPlayer): MediaSourceElement | undefined {
-  const sources = player.mediaSources
-  const sized = sources.find((s) => s.getRenditions().some((r) => r.width !== undefined || r.height !== undefined))
-  return sized ?? [...sources].sort((a, b) => b.getRenditions().length - a.getRenditions().length)[0]
-}
-
-/** Undefined when there is nothing to choose between, or a bitrate is unknown. */
-function videoLadder(player: MOQtailPlayer): Ladder | undefined {
-  const source = videoSource(player)
-  const renditions = (source?.getRenditions() ?? []).filter((r) => r.selected).sort((a, b) => a.bitrate - b.bitrate)
-  if (!source || renditions.length < 2 || renditions.some((r) => !(r.bitrate > 0))) return undefined
-
-  return { source, renditions }
-}
-
-function seconds(): number {
-  return performance.now() / 1000
 }

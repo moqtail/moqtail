@@ -15,43 +15,43 @@
  */
 
 import type { DataObjectEvent } from 'moqtail/client'
+import type { Location } from 'moqtail/model'
 import {
   eachClient,
   followData,
   parseMsfUrl,
   type AbrController,
-  type MediaSourceElement,
   type MOQtailPlayer,
   type Rendition,
 } from 'moqtail/player'
-import { SwmaRule, type Move } from './rule'
+import { seconds, videoLadder, type Ladder } from '../ladder'
+import { SKIPS, SwmaRule, type Move } from './rule'
 
 /** @public What the controller did on an estimate or a skipped group, for logging. */
 export interface SwmaDecision {
   action: 'up' | 'down' | 'stay'
   /** Set on a switch: `start` for the move to the lowest rendition on attach. */
   cause?: 'start' | 'estimate' | 'fast' | 'congestion'
-  /** The smoothed throughput in bits per second, NaN until two samples agree. */
+  /** The mean of the last two samples in bits per second, NaN until the second sample. */
   estimate: number
-  /** The bitrate playing. */
   playing: number
   /** Set on a switch: the bitrate asked for. */
   switchedTo?: number
 }
 
-/** Shorter bursts are too short to time. */
 const MIN_SAMPLE_SECONDS = 0.001
-/** A keyframe in one read says the link is fast only when it spans several packets. */
-const FAST_MIN_BYTES = 4_800
+/**
+ * A keyframe in one read says the link is fast only when, at the up band, it would take longer
+ * than a long main-thread task to arrive: a task that delays the reader also puts it in one read.
+ */
+const LONG_TASK_SECONDS = 0.05
 
-/** A player's video source and the renditions ABR may choose from, by bitrate. */
-interface Ladder {
-  source: MediaSourceElement
-  renditions: Rendition[]
+const decoder = new TextDecoder()
+
+interface Playing extends Ladder {
   playing: Rendition
 }
 
-/** Everything that lives as long as one attachment. */
 interface Session {
   player: MOQtailPlayer
   rule: SwmaRule
@@ -63,7 +63,7 @@ interface Session {
 /**
  * @public
  * SWMA for live playback: a throughput rule. It measures the link on the first object of each
- * group, the keyframe, and moves when three estimates in a row clear its bands.
+ * group, the keyframe, and moves when three estimates within 5 s clear its bands.
  */
 export class SwmaAbrController implements AbrController {
   readonly #up: number
@@ -88,26 +88,36 @@ export class SwmaAbrController implements AbrController {
       stop: () => {},
     }
 
-    // Streams whose first object is still to come
-    const fresh = new Set<number>()
+    const awaitingFirst = new Set<number>()
     const unfollow = followData(player, (event, track, header) => {
       if (header.stream !== 'subgroup') return
-      if (event.kind === 'header') fresh.add(event.streamId)
-      if (event.kind === 'end') fresh.delete(event.streamId)
-      if (event.kind !== 'object' || !fresh.delete(event.streamId)) return
+      if (event.kind === 'header') awaitingFirst.add(event.streamId)
+      if (event.kind === 'end') awaitingFirst.delete(event.streamId)
+      if (event.kind !== 'object' || !awaitingFirst.delete(event.streamId)) return
 
-      if (track !== undefined) this.#sampled(session, event, track)
+      const ladder = this.#start(session)
+      if (ladder && track !== undefined && inLadder(ladder, track)) this.#sampled(session, ladder, event)
     })
 
     const unclient = eachClient(player, (client) => {
-      // Several gaps in one group count once
-      const gapped = new Set<string>()
-      const onGap = (requestId: bigint, from: { group: bigint }) => {
-        const key = `${requestId}:${from.group}`
-        if (gapped.has(key)) return
+      // The last group counted per request: several gaps in one group count once
+      const counted = new Map<bigint, bigint>()
+      const onGap = (requestId: bigint, from: Location, to: Location) => {
+        const alias = client.subscriptionAliasMap.get(requestId)
+        const name = alias === undefined ? undefined : client.aliasFullTrackNameMap.get(alias)
+        const ladder = this.#start(session)
+        if (!name || !ladder || !inLadder(ladder, decoder.decode(name.name))) return
 
-        gapped.add(key)
-        this.#skipped(session)
+        // `to` was released, so its group counts only when the gap stays within it
+        const last = to.group > from.group ? to.group - 1n : from.group
+        const previous = counted.get(requestId)
+        const first = previous !== undefined && previous >= from.group ? previous + 1n : from.group
+        if (first > last) return
+
+        counted.set(requestId, last)
+        // More than SKIPS groups at once act no differently from SKIPS
+        const groups = Math.min(Number(last - first + 1n), SKIPS)
+        for (let i = 0; i < groups; i++) this.#skipped(session, ladder)
       }
 
       client.on('orderinggap', onGap)
@@ -128,16 +138,14 @@ export class SwmaAbrController implements AbrController {
   }
 
   /** The keyframe's bytes after its first read, over the time they took; in one read, a fast signal. */
-  #sampled(session: Session, event: DataObjectEvent, track: string): void {
-    const ladder = this.#start(session)
-    if (!ladder || !ladder.renditions.some((r) => (r.ladder ?? [parseMsfUrl(r.src).track]).includes(track))) return
-
+  #sampled(session: Session, ladder: Playing, event: DataObjectEvent): void {
     const bitrates = ladder.renditions.map((r) => r.bitrate)
     const playing = ladder.playing.bitrate
     const spread = event.spread
     if (!spread) {
-      if (event.payloadLength >= FAST_MIN_BYTES)
+      if (event.payloadLength * 8 >= LONG_TASK_SECONDS * this.#up * playing) {
         this.#act(session, ladder, session.rule.fast(seconds(), bitrates, playing))
+      }
       return
     }
 
@@ -147,19 +155,19 @@ export class SwmaAbrController implements AbrController {
     this.#act(session, ladder, session.rule.sample((spread.laterBytes * 8) / took, seconds(), bitrates, playing))
   }
 
-  #skipped(session: Session): void {
-    const ladder = this.#start(session)
-    if (!ladder) return
-
+  #skipped(session: Session, ladder: Playing): void {
     const bitrates = ladder.renditions.map((r) => r.bitrate)
     this.#act(session, ladder, session.rule.skipped(seconds(), bitrates))
   }
 
   /** The ladder, after the first move to its lowest rendition: SWMA climbs from there. */
-  #start(session: Session): Ladder | undefined {
-    const ladder = videoLadder(session.player)
-    if (!ladder) return undefined
-    if (session.requested === ladder.playing.id) session.requested = undefined
+  #start(session: Session): Playing | undefined {
+    const found = videoLadder(session.player)
+    const playing = found?.renditions.find((r) => r.active)
+    if (!found || !playing) return undefined
+
+    const ladder = { ...found, playing }
+    if (session.requested === playing.id) session.requested = undefined
     if (this.#started) return ladder
 
     this.#started = true
@@ -167,7 +175,7 @@ export class SwmaAbrController implements AbrController {
     return ladder
   }
 
-  #act(session: Session, ladder: Ladder, move: Move | undefined): void {
+  #act(session: Session, ladder: Playing, move: Move | undefined): void {
     const target = move && ladder.renditions.find((r) => r.bitrate === move.target)
     if (!target || !this.#switch(session, ladder, target, move.cause)) {
       this.#onDecision?.({ action: 'stay', estimate: session.rule.estimate, playing: ladder.playing.bitrate })
@@ -178,7 +186,7 @@ export class SwmaAbrController implements AbrController {
   }
 
   /** Asks for `target`; false when it plays already or was asked for and hasn't landed yet. */
-  #switch(session: Session, ladder: Ladder, target: Rendition, cause: NonNullable<SwmaDecision['cause']>): boolean {
+  #switch(session: Session, ladder: Playing, target: Rendition, cause: NonNullable<SwmaDecision['cause']>): boolean {
     if (target === ladder.playing || target.id === session.requested) return false
 
     session.requested = target.id
@@ -197,25 +205,8 @@ export class SwmaAbrController implements AbrController {
   }
 }
 
-/** The source with video renditions, else the one with the most renditions. */
-function videoSource(player: MOQtailPlayer): MediaSourceElement | undefined {
-  const sources = player.mediaSources
-  const sized = sources.find((s) => s.getRenditions().some((r) => r.width !== undefined || r.height !== undefined))
-  return sized ?? [...sources].sort((a, b) => b.getRenditions().length - a.getRenditions().length)[0]
-}
-
-/** Undefined when there is nothing to choose between, a bitrate is unknown, or nothing plays yet. */
-function videoLadder(player: MOQtailPlayer): Ladder | undefined {
-  const source = videoSource(player)
-  const renditions = (source?.getRenditions() ?? []).filter((r) => r.selected).sort((a, b) => a.bitrate - b.bitrate)
-  const playing = renditions.find((r) => r.active)
-  if (!source || !playing || renditions.length < 2 || renditions.some((r) => !(r.bitrate > 0))) return undefined
-
-  return { source, renditions, playing }
-}
-
-function seconds(): number {
-  return performance.now() / 1000
+function inLadder(ladder: Ladder, track: string): boolean {
+  return ladder.renditions.some((r) => (r.ladder ?? [parseMsfUrl(r.src).track]).includes(track))
 }
 
 if (import.meta.vitest) {
@@ -228,9 +219,20 @@ if (import.meta.vitest) {
   /** A player whose one video source plays `video2000000` and switches at once. */
   function fakePlayer() {
     const tracks = new Map<bigint, string>()
-    const client = Object.assign(new Emitter<{ dataevent: (e: unknown) => void; orderinggap: () => void }>(), {
-      trackNameOf: (header: { requestId: bigint }) => FullTrackName.tryNew('live', tracks.get(header.requestId)!),
-    })
+    const client = Object.assign(
+      new Emitter<{
+        dataevent: (e: unknown) => void
+        orderinggap: (requestId: bigint, from: unknown, to: unknown) => void
+      }>(),
+      {
+        trackNameOf: (header: { requestId: bigint }) => FullTrackName.tryNew('live', tracks.get(header.requestId)!),
+        // Each request's track alias is the request ID
+        subscriptionAliasMap: { get: (requestId: bigint) => requestId },
+        aliasFullTrackNameMap: {
+          get: (alias: bigint) => (tracks.has(alias) ? FullTrackName.tryNew('live', tracks.get(alias)!) : undefined),
+        },
+      },
+    )
     const renditions = BITRATES.map((bitrate) => ({
       id: `video${bitrate}`,
       src: `moqt://example.com/relay#msf:live--video${bitrate}`,
@@ -253,39 +255,39 @@ if (import.meta.vitest) {
     vi.restoreAllMocks()
   })
 
+  /** Emits one group of `track` on its own stream: a first object that took 100 ms at `bps`, then `rest`. */
+  function emitGroup(fake: ReturnType<typeof fakePlayer>, at: number, track: string, bps: number, rest: number) {
+    const requestId = BigInt(track.length)
+    fake.tracks.set(requestId, track)
+    const base = { direction: 'in', streamId: Math.random(), at }
+    fake.client.emit('dataevent', { ...base, kind: 'header', stream: 'subgroup', requestId })
+    const object = (laterBytes: number) => ({
+      ...base,
+      kind: 'object',
+      groupId: 1n,
+      objectId: 0n,
+      payloadLength: laterBytes,
+      spread: { firstReadAt: at - 100, laterBytes },
+    })
+    fake.client.emit('dataevent', object((bps * 0.1) / 8))
+    fake.client.emit('dataevent', object(rest))
+  }
+
   describe('SwmaAbrController', () => {
     test('starts at the lowest rendition, then climbs on the keyframes of video groups alone', () => {
       let now = 0
       vi.spyOn(performance, 'now').mockImplementation(() => now)
-      const { player, client, tracks, renditions } = fakePlayer()
+      const fake = fakePlayer()
       const decisions: SwmaDecision[] = []
-      new SwmaAbrController(1.8, 1.2, (d) => decisions.push(d)).attach(player)
-
-      let streamId = 0
-      /** One group of `track` on its own stream: a first object that took 100 ms at `bps`, then `rest`. */
-      const group = (track: string, bps: number, rest: number) => {
-        const requestId = BigInt(track.length)
-        tracks.set(requestId, track)
-        const base = { direction: 'in', streamId: ++streamId, at: now }
-        client.emit('dataevent', { ...base, kind: 'header', stream: 'subgroup', requestId })
-        const object = (laterBytes: number) => ({
-          ...base,
-          kind: 'object',
-          groupId: 1n,
-          objectId: 0n,
-          payloadLength: laterBytes,
-          spread: { firstReadAt: now - 100, laterBytes },
-        })
-        client.emit('dataevent', object((bps * 0.1) / 8))
-        client.emit('dataevent', object(rest))
-      }
+      new SwmaAbrController(1.8, 1.2, (d) => decisions.push(d)).attach(fake.player)
 
       for (let second = 0; second < 10; second++) {
         now = second * 1000
-        // About 5 Mbps on the keyframe; the later objects, and audio, would read far higher
-        group('video500000', 5_000_000 * (second % 2 === 0 ? 1.01 : 0.99), 10_000_000)
-        group('audio', 50_000_000, 0)
+        // 5 Mbps on the keyframe; the later objects, and audio, would read far higher
+        emitGroup(fake, now, 'video500000', 5_000_000, 10_000_000)
+        emitGroup(fake, now, 'audio', 50_000_000, 0)
       }
+      const { renditions } = fake
 
       const switches = decisions.filter((d) => d.action !== 'stay')
       expect(switches.map((d) => [d.action, d.cause, d.switchedTo])).toEqual([
@@ -318,6 +320,36 @@ if (import.meta.vitest) {
         ['up', 'fast', 1_000_000],
       ])
       expect(renditions.find((r) => r.active)?.bitrate).toBe(1_000_000)
+    })
+
+    test('a gap over five video groups drops to the lowest rendition; audio gaps and repeats count nothing', () => {
+      let now = 0
+      vi.spyOn(performance, 'now').mockImplementation(() => now)
+      const fake = fakePlayer()
+      const decisions: SwmaDecision[] = []
+      new SwmaAbrController(1.8, 1.2, (d) => decisions.push(d)).attach(fake.player)
+
+      for (let second = 0; second < 7; second++) {
+        now = second * 1000
+        // Back on 2 Mbps once the start's switch has landed, at an estimate that calls for no move
+        if (second === 2) for (const r of fake.renditions) r.active = r.bitrate === 2_000_000
+        emitGroup(fake, now, 'video2000000', 3_000_000, 0)
+        emitGroup(fake, now, 'audio', 3_000_000, 0)
+      }
+
+      const video = BigInt('video2000000'.length)
+      const audio = BigInt('audio'.length)
+      const at = (group: bigint) => ({ group, object: 0n })
+      fake.client.emit('orderinggap', audio, at(10n), at(20n))
+      fake.client.emit('orderinggap', video, at(10n), at(13n))
+      fake.client.emit('orderinggap', video, at(11n), at(12n))
+      expect(decisions.filter((d) => d.action !== 'stay')).toHaveLength(1)
+
+      fake.client.emit('orderinggap', video, at(13n), at(15n))
+      expect(decisions.filter((d) => d.action !== 'stay').map((d) => [d.action, d.cause, d.switchedTo])).toEqual([
+        ['down', 'start', 500_000],
+        ['down', 'congestion', 500_000],
+      ])
     })
   })
 }

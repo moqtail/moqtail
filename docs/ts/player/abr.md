@@ -101,7 +101,7 @@ const player = new MOQtailPlayer({ plugins: [liveBuffer(), swmaAbr()] })
 ```
 
 - **Start.** It switches to the lowest rendition when it first attaches, and climbs from there. A later attach, as after a rendition picked by hand is released, keeps the rendition playing. It makes no other move for the first 5 s of measurements.
-- **Measure.** A keyframe that arrives over more than one read is a sample: its bytes after the first read over the time they took. The estimate is the mean of the last two samples. A keyframe of 4,800 bytes or more that arrives in one read can't be timed: the link is much faster than the stream, so it counts as a high estimate without a value.
+- **Measure.** A keyframe that arrives over more than one read is a sample: its bytes after the first read over the time they took. The estimate is the mean of the last two samples. A keyframe that arrives in one read can't be timed. When it is large enough to take more than 50 ms at `up` times the playing bitrate, it counts as a high estimate without a value: a link that slow would have spread it over reads, even behind a long task on the main thread.
 - **Up** when three estimates within 5 s are above `up` times the playing bitrate. It goes to the highest rendition the estimate covers `up` times, or one rendition up when the third is a keyframe in one read. After any switch, it waits 15 s before the next up.
 - **Down** when three estimates within 5 s are below `down` times the playing bitrate. It goes to the highest lower rendition the estimate covers `down` times, or to the lowest when none fits. A down doesn't wait for the 15 s after a switch.
 - **Congestion.** Five groups the player stops waiting for within 5 s send it to the lowest rendition and reset the estimate.

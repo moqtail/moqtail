@@ -53,8 +53,8 @@ npm install moqtail custom-media-element media-tracks
 
 ```html
 <script type="module">
-  import { defineMOQtailVideo } from 'moqtail/player/component'
-  defineMOQtailVideo()
+  import { defineMOQtailElements } from 'moqtail/player/component'
+  defineMOQtailElements()
 </script>
 
 <moqtail-video src="moqt://relay.moqtail.dev#msf:moqtail-ch07--catalog" autoplay muted playsinline></moqtail-video>

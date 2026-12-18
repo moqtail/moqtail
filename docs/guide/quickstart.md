@@ -63,14 +63,14 @@ In `index.html`, replace `<div id="app"></div>` with a `<moqtail-video>`. Then r
 ```
 
 ```ts [src/main.ts]
-import { defineMOQtailVideo } from 'moqtail/player/component'
+import { defineMOQtailElements } from 'moqtail/player/component'
 
-defineMOQtailVideo()
+defineMOQtailElements()
 ```
 
 :::
 
-`defineMOQtailVideo()` registers the element. Its `src` is an MSF URL: the relay's address, then `#msf:` and the track to start from, here the catalog of the stream `moqtail-ch07`.
+`defineMOQtailElements()` registers the MOQtail elements, `<moqtail-video>` among them. Its `src` is an MSF URL: the relay's address, then `#msf:` and the track to start from, here the catalog of the stream `moqtail-ch07`.
 
 ## 5. Run it
 

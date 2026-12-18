@@ -15,22 +15,21 @@
  */
 
 /**
- * `<moqtail-video>`: a `<video>` in a shadow root, played by a `MOQtailPlayer` built from
- * `source`. `MOQtailVideoAdapter` drives the player, as a Video.js v10 media adapter that
- * a framework component can also attach to its own `<video>`. HTMLMediaElement forwarding comes from
- * Video.js's `CustomMediaElement`, tracks and renditions from its media-tracks. Without `HTMLElement`,
- * as in a server, the class still loads.
+ * What `<moqtail-video>` and `<moqtail-canvas>` share: a `MOQtailPlayer` built from `source` on
+ * the element in their shadow root, driven by a Video.js v10 media adapter that a framework
+ * component can also attach to its own element. HTMLMediaElement forwarding comes from Video.js's
+ * `CustomMediaElement`, tracks and renditions from its media-tracks. Without `HTMLElement`, as in a
+ * server, the classes still load.
  */
 
 import type {
-  EngineAdapter,
   MediaAudioRenditionCapability,
   MediaAudioTrackCapability,
   MediaVideoRenditionCapability,
   MediaVideoTrackCapability,
   VideoRenditionLike,
 } from '@videojs/media'
-import { CustomMediaElement, HTMLVideoAdapter } from '@videojs/media/dom'
+import { HTMLVideoAdapter, type HTMLVideoTargetLike } from '@videojs/media/dom'
 import { MediaTracksMixin } from '@videojs/media/media-tracks'
 import { abr } from '@moqtail/plugin-abr'
 import {
@@ -42,8 +41,8 @@ import {
   type PlayerEvents,
   type StreamType,
 } from '@/player'
+import { Renditions } from '@/player/component/renditions'
 import { deepEqual } from '@/player/util/json'
-import { Renditions } from './renditions'
 
 /** @public What to play, and how: the shape of `source` on Video.js v10's media adapters. */
 export interface MOQtailSource {
@@ -72,8 +71,8 @@ export interface MOQtailVideoAdapterProps {
 
 const MEDIA_ERROR_CODES: Record<PlayerErrorCategory, number> = { aborted: 1, network: 2, media: 3, source: 4 }
 
-/** An event of the adapter's own, as opposed to one forwarded from the `<video>`. */
-class MOQtailMediaEvent extends Event {}
+/** An event of the adapter's own, as opposed to one forwarded from its target. */
+export class MOQtailMediaEvent extends Event {}
 
 /** `HTMLVideoAdapter` with media-tracks' track and rendition lists, which the mixin adds to its prototype. */
 class MediaTracksVideoAdapter extends HTMLVideoAdapter {}
@@ -85,11 +84,8 @@ interface MediaTracksVideoAdapter
     MediaAudioRenditionCapability {}
 MediaTracksMixin(MediaTracksVideoAdapter)
 
-/** @public HTMLMediaElement and the media-ui-extensions IDL over a `MOQtailPlayer`, for Video.js v10. */
-export class MOQtailVideoAdapter
-  extends MediaTracksVideoAdapter
-  implements MOQtailVideoAdapterProps, EngineAdapter<MOQtailPlayer, HTMLVideoElement>
-{
+/** HTMLMediaElement and the media-ui-extensions IDL over a `MOQtailPlayer` on its target, for Video.js v10. */
+export class MOQtailMediaAdapter extends MediaTracksVideoAdapter implements MOQtailVideoAdapterProps {
   static readonly defaultProps: MOQtailVideoAdapterProps = { src: '', source: null }
 
   /** What `on()` added, given to each new player. */
@@ -97,7 +93,7 @@ export class MOQtailVideoAdapter
   #source: MOQtailSource | null = null
   #player: MOQtailPlayer | undefined
   #renditions: Renditions | undefined
-  /** The previous player's teardown; the next one waits for it, since both drive the same video. */
+  /** The previous player's teardown; the next one waits for it, since both drive the same target. */
   #destroyed: Promise<void> = Promise.resolve()
   #streamType: StreamType = 'unknown'
   #error: MediaError | null = null
@@ -105,7 +101,7 @@ export class MOQtailVideoAdapter
 
   constructor() {
     super()
-    // The video's own `error` is left out: the sink recovers from those, and fatal ones arrive through the player
+    // The target's own `error` is left out: the sink recovers from those, and fatal ones arrive through the player
     this.addEventListener('error', stopForwardedEvent)
   }
 
@@ -174,7 +170,7 @@ export class MOQtailVideoAdapter
 
   /** Proposal 0007: where the live edge starts, in seconds; `NaN` on demand. */
   override get liveEdgeStart(): number {
-    return (this.#player?.mediaSink?.liveEdgeStart ?? NaN) - this.#offset()
+    return (this.#player?.mediaSink?.liveEdgeStart ?? NaN) - this.offset()
   }
 
   /**
@@ -186,41 +182,13 @@ export class MOQtailVideoAdapter
     return this.#dvrRange ? Infinity : 0
   }
 
-  /**
-   * Live with an accessible window, the adapter's times count from the window's start: seekbars
-   * such as Video.js's start at 0. The video and the player keep media time.
-   */
-  override get currentTime(): number {
-    return super.currentTime - this.#offset()
-  }
-
-  override set currentTime(value: number) {
-    // Live without an accessible window has no DVR (MSF 5.2.46)
-    if (this.#streamType === 'live' && !this.#dvrRange) return
-    super.currentTime = value + this.#offset()
-  }
-
   /** Live, the accessible window, or nothing without one. */
   override get seekable(): TimeRanges {
-    // Before a video is attached, Video.js has no ranges; the element keeps HTMLMediaElement's empty ones
+    // Before a target is attached, Video.js has no ranges; the element keeps HTMLMediaElement's empty ones
     if (this.#streamType !== 'live') return super.seekable ?? timeRanges([])
 
     const range = this.#dvrRange
     return timeRanges(range ? [[0, range.end - range.start]] : [])
-  }
-
-  override get buffered(): TimeRanges {
-    const offset = this.#offset()
-    const native = super.buffered ?? timeRanges([])
-    if (offset === 0) return native
-
-    const pairs: [number, number][] = []
-    for (let i = 0; i < native.length; i++) {
-      const end = native.end(i) - offset
-      if (end > 0) pairs.push([Math.max(0, native.start(i) - offset), end])
-    }
-
-    return timeRanges(pairs)
   }
 
   override get error(): MediaError | null {
@@ -244,7 +212,7 @@ export class MOQtailVideoAdapter
   }
 
   /** A `src` set before there was a video to play on loads now. */
-  override attach(target: HTMLVideoElement): void {
+  override attach(target: HTMLVideoTargetLike): void {
     super.attach(target)
 
     if (this.#src && !this.#player) this.load()
@@ -261,14 +229,14 @@ export class MOQtailVideoAdapter
     this.#unload()
 
     const src = this.#src
-    const video = this.target as HTMLVideoElement | null
-    if (!src || !video) return
+    const target = this.target
+    if (!src || !(target instanceof HTMLVideoElement || target instanceof HTMLCanvasElement)) return
 
     let player: MOQtailPlayer
     try {
       player = new MOQtailPlayer(this.#playerOptions())
         .source(src, { switchFrom: this.#source?.switchFrom ?? false })
-        .sink(video)
+        .sink(target)
     } catch (error) {
       queueMicrotask(() => this.#fail(asPlayerError(error)))
       return
@@ -295,6 +263,11 @@ export class MOQtailVideoAdapter
 
     await this.#init(player)
     await player.play()
+  }
+
+  /** Live with an accessible window, where the adapter's times start. */
+  protected offset(): number {
+    return this.#dvrRange?.start ?? 0
   }
 
   /** `source.engine.moqtail`, with `liveBuffer()` and `abr()` as the plugins when it sets none. */
@@ -336,10 +309,6 @@ export class MOQtailVideoAdapter
     return this.#streamType === 'live' ? this.#player?.mediaSink?.dvrRange : undefined
   }
 
-  #offset(): number {
-    return this.#dvrRange?.start ?? 0
-  }
-
   #setStreamType(type: StreamType): void {
     if (type === this.#streamType) return
     this.#streamType = type
@@ -352,17 +321,13 @@ export class MOQtailVideoAdapter
   }
 }
 
-/** @public A `<video>`-backed element implementing HTMLMediaElement and the media-ui-extensions IDL. */
-export class MOQtailVideoElement extends CustomMediaElement('video', MOQtailVideoAdapter) {
-  constructor() {
-    super()
-    // Set on the instance before the element was defined: move it to the accessor
-    if (Object.hasOwn(this, 'source')) {
-      const value = this.source
-      Reflect.deleteProperty(this, 'source')
-      this.source = value
-    }
-  }
+/** A `source` set on the element before it was defined shadows the accessor: move it there. */
+export function upgradeSource(element: { source: MOQtailSource | null }): void {
+  if (!Object.hasOwn(element, 'source')) return
+
+  const value = element.source
+  Reflect.deleteProperty(element, 'source')
+  element.source = value
 }
 
 function stopForwardedEvent(event: Event): void {
@@ -378,7 +343,7 @@ function asPlayerError(error: unknown): PlayerError {
 }
 
 /** `TimeRanges` can't be constructed either. */
-function timeRanges(pairs: readonly [number, number][]): TimeRanges {
+export function timeRanges(pairs: readonly [number, number][]): TimeRanges {
   const at = (i: number, edge: 0 | 1) => {
     const pair = pairs[i]
     if (!pair) throw new DOMException(`No range ${i}`, 'IndexSizeError')

@@ -69,6 +69,8 @@ export interface MediaSinkElement extends EventTarget {
   /** Live with an accessible window (MSF 5.2.46): the seconds it covers. Undefined without DVR. */
   readonly dvrRange: { start: number; end: number } | undefined
   setPlaybackRate(rate: number): void
+  /** The audio's gain, from 0 (silent) to 1, for a sink that outputs the audio itself rather than through a media element. */
+  setVolume?(volume: number): void
   play(): Promise<void>
   pause(): Promise<void>
   seek(mediaTime: number): Promise<void>

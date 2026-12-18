@@ -15,7 +15,8 @@
  */
 
 /**
- * The Video.js v10 integration: `<moqtail-player>` and `<moqtail-skin>` around `<moqtail-video>`.
+ * The Video.js v10 integration: `<moqtail-player>` and `<moqtail-skin>` around `<moqtail-video>` or
+ * `<moqtail-canvas>`.
  * The player is the video preset plus the live feature, and the skin is the default video skin
  * with a Live button, which shows only for live streams, and no time slider without anything to seek.
  */
@@ -24,7 +25,7 @@ import '@videojs/html/video/skin';
 import '@videojs/html/ui/live-button';
 import { createPlayer, liveFeature, MediaAttachMixin } from '@videojs/html';
 import { videoFeatures, VideoSkinElement } from '@videojs/html/video';
-import { MOQtailVideoElement } from 'moqtail/player/component';
+import { MOQtailCanvasElement, MOQtailVideoElement } from 'moqtail/player/component';
 import SKIN_CSS from './videojs.css?raw';
 
 const skinSheet = new CSSStyleSheet();
@@ -55,6 +56,7 @@ class MOQtailSkinElement extends VideoSkinElement {
 // Video.js finds its media through this mixin, as its own media elements do
 const elements: [string, CustomElementConstructor][] = [
   ['moqtail-video', class extends MediaAttachMixin(MOQtailVideoElement) {}],
+  ['moqtail-canvas', class extends MediaAttachMixin(MOQtailCanvasElement) {}],
   ['moqtail-player', class extends PlayerElement {}],
   ['moqtail-skin', MOQtailSkinElement],
 ];

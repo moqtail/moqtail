@@ -24,9 +24,9 @@ import { Fragment, type ComponentChildren, type RefObject } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { DataEvent, Message } from 'moqtail';
 import type { CatalogElement, MOQtailPlayer, PlayerEvents } from 'moqtail/player';
-import type { MOQtailVideoElement } from 'moqtail/player/component';
 import { followData, followMessages } from '@/lib/data';
 import { cn } from '@/lib/utils';
+import type { Media } from '@/types';
 
 type Tab = 'events' | 'messages' | 'objects' | 'status' | 'catalog';
 type Tone = 'element' | 'player' | 'warn';
@@ -52,7 +52,7 @@ interface Column {
 }
 
 interface Props {
-  videoRef: RefObject<MOQtailVideoElement | null>;
+  videoRef: RefObject<Media | null>;
   player: MOQtailPlayer | undefined;
   catalog: CatalogElement | undefined;
   session: number;
@@ -152,7 +152,7 @@ export function Advanced({ videoRef, player, catalog, session }: Props) {
 
 /** Element, rendition, and player events, newest last. */
 function useEvents(
-  videoRef: RefObject<MOQtailVideoElement | null>,
+  videoRef: RefObject<Media | null>,
   player: MOQtailPlayer | undefined,
   session: number,
 ) {
@@ -200,7 +200,8 @@ function useEvents(
       );
     }
     return () => abort.abort();
-  }, [videoRef]);
+    // Each session can be on a new element: Prefer LOC and its fallback swap it
+  }, [videoRef, session]);
 
   useEffect(() => {
     if (!player) return;
@@ -437,23 +438,17 @@ function StatusView({ videoRef, player, catalog }: Omit<Props, 'session'>) {
   const video = videoRef.current;
   if (!video || !player)
     return <Empty title="Not connected">Connect to a stream to see its status.</Empty>;
-  // The canvas player's sink, which the element doesn't play; the element's times count from the DVR start
-  const sink = video.player === player ? undefined : player.mediaSink;
-  const media = sink ?? video;
-  const dvr = sink?.dvrRange;
+  // The element's times count from the DVR start
   const rows: [string, string][] = [
     ['State', `${player.state} · ${video.streamType}`],
-    ['Playhead', `${seconds(media.currentTime)} / ${seconds(video.duration)}`],
-    ['Rate', rate(media.playbackRate)],
+    ['Playhead', `${seconds(video.currentTime)} / ${seconds(video.duration)}`],
+    ['Rate', rate(video.playbackRate)],
     ['Ready state', `${video.readyState} (${READY_STATES[video.readyState]})`],
     ['Video', video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : '–'],
-    ['Buffered', ranges(media.buffered)],
-    ['Forward buffer', seconds(forward(media))],
-    [
-      'Seekable',
-      sink ? (dvr ? `${dvr.start.toFixed(2)}–${dvr.end.toFixed(2)}` : '–') : ranges(video.seekable),
-    ],
-    ['Live edge start', seconds(media.liveEdgeStart)],
+    ['Buffered', ranges(video.buffered)],
+    ['Forward buffer', seconds(forward(video))],
+    ['Seekable', ranges(video.seekable)],
+    ['Live edge start', seconds(video.liveEdgeStart)],
   ];
   const tracks = catalog?.tracks ?? [];
   return (
@@ -540,7 +535,7 @@ function Empty({ title, children }: { title: string; children: ComponentChildren
   );
 }
 
-function describeElementEvent(video: MOQtailVideoElement, name: string): string {
+function describeElementEvent(video: Media, name: string): string {
   if (name === 'streamtypechange') return `streamtypechange ${video.streamType}`;
   if (name === 'ratechange') return `ratechange ${rate(video.playbackRate)}`;
   if (name === 'durationchange') return `durationchange ${seconds(video.duration)}`;

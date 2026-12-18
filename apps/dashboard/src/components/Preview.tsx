@@ -87,7 +87,7 @@ export function Preview(props: { namespace: string }) {
     try {
       const url = catalogUrl(await moqUrl(relay, api), props.namespace);
       // The player is loaded only when it is wanted; it is most of the dashboard's size
-      (await import('moqtail/player/component')).defineMOQtailVideo();
+      (await import('moqtail/player/component')).defineMOQtailElements();
       setSrc(url);
     } catch (e) {
       setError(`Could not start the player: ${e instanceof Error ? e.message : String(e)}`);

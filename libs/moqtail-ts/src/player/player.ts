@@ -360,6 +360,7 @@ export class MOQtailPlayer extends Emitter<PlayerEvents> {
   /** A video element gets the `MSE` sink with `options`, a canvas the `Playout` sink with them. */
   sink(video: HTMLVideoElement, options?: Omit<MSEOptions, 'video'>): this
   sink(canvas: HTMLCanvasElement, options?: Omit<PlayoutOptions, 'canvas'>): this
+  sink(target: HTMLVideoElement | HTMLCanvasElement): this
   sink(definition: SinkElementDefinition, options?: Record<string, unknown>): this
   sink(
     target: HTMLVideoElement | HTMLCanvasElement | SinkElementDefinition,

@@ -14,18 +14,24 @@
  * limitations under the License.
  */
 
-import { MOQtailVideoElement } from './element'
+import { MOQtailCanvasElement } from './element/canvas'
+import { MOQtailVideoElement } from './element/video'
 
-export {
-  MOQtailVideoAdapter,
-  MOQtailVideoElement,
-  type MOQtailEngineConfig,
-  type MOQtailSource,
-  type MOQtailVideoAdapterProps,
-} from './element'
+export { MOQtailCanvasAdapter, MOQtailCanvasElement } from './element/canvas'
+export type { MOQtailEngineConfig, MOQtailSource, MOQtailVideoAdapterProps } from './element/common'
+export { MOQtailVideoAdapter, MOQtailVideoElement } from './element/video'
 
-/** @public Registers `MOQtailVideoElement` as `name`. A no-op when it's taken or there's no `customElements`. */
-export function defineMOQtailVideo(name = 'moqtail-video'): void {
-  if (typeof customElements === 'undefined' || customElements.get(name)) return
-  customElements.define(name, MOQtailVideoElement)
+/**
+ * @public Registers `<moqtail-video>` and `<moqtail-canvas>`, named `${prefix}-video` and `${prefix}-canvas`.
+ * The player loads its sinks on first use, so the elements a page doesn't use cost little. A name
+ * that's taken is skipped, and without `customElements` nothing is registered.
+ */
+export function defineMOQtailElements(prefix = 'moqtail'): void {
+  if (typeof customElements === 'undefined') return
+
+  const elements = { video: MOQtailVideoElement, canvas: MOQtailCanvasElement }
+  for (const [kind, element] of Object.entries(elements)) {
+    const name = `${prefix}-${kind}`
+    if (!customElements.get(name)) customElements.define(name, element)
+  }
 }

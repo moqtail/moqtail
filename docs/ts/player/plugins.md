@@ -173,7 +173,7 @@ What the player asks of an element beyond its pads goes through the interfaces i
 | -------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MEDIA_SOURCE` | `MediaSourceElement` | Renditions: `getRenditions()`, `switch()`, `selectRenditions()`, `setTracks()`. `player.mediaSources` lists these sources, except those another media source loaded. |
 | `ABR`          | `MediaSourceElement` | A media source that switches among its selected renditions itself. The ABR controller leaves it alone.                                                               |
-| `MEDIA_SINK`   | `MediaSinkElement`   | Playback: `play()`, `pause()`, `seek()`, `setPlaybackRate()`, the time and the media events. The first one is `player.mediaSink`.                                    |
+| `MEDIA_SINK`   | `MediaSinkElement`   | Playback: `play()`, `pause()`, `seek()`, `setPlaybackRate()`, an optional `setVolume()`, the time and the media events. The first one is `player.mediaSink`.         |
 
 `hasInterface(element, MEDIA_SINK)` narrows an element to the interface, when its definition lists it.
 

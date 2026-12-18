@@ -76,9 +76,9 @@ With `<moqtail-video>`, set `config.plugins` before `src`. The element reads `co
 ```ts
 import { abr } from '@moqtail/plugin-abr'
 import { liveBuffer } from 'moqtail/player'
-import { defineMOQtailVideo, type MOQtailVideoElement } from 'moqtail/player/component'
+import { defineMOQtailElements, type MOQtailVideoElement } from 'moqtail/player/component'
 
-defineMOQtailVideo()
+defineMOQtailElements()
 
 const video = document.querySelector<MOQtailVideoElement>('moqtail-video')!
 video.config = { plugins: [liveBuffer({ targetLatency: 2 }), abr()] }

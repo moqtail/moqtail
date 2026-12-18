@@ -15,7 +15,7 @@
  */
 
 import type { HTMLAttributes, VideoHTMLAttributes } from 'preact';
-import type { MOQtailVideoElement } from 'moqtail/player/component';
+import type { MOQtailCanvasElement, MOQtailVideoElement } from 'moqtail/player/component';
 
 declare module 'preact' {
   namespace JSX {
@@ -23,6 +23,7 @@ declare module 'preact' {
       'moqtail-player': HTMLAttributes<HTMLElement>;
       'moqtail-skin': HTMLAttributes<HTMLElement>;
       'moqtail-video': VideoHTMLAttributes<MOQtailVideoElement>;
+      'moqtail-canvas': VideoHTMLAttributes<MOQtailCanvasElement>;
     }
   }
 }

@@ -15,16 +15,19 @@
  */
 
 import type { CatalogTrack, PlayerState } from 'moqtail/player';
+import type { MOQtailCanvasElement, MOQtailVideoElement } from 'moqtail/player/component';
 
 export type Track = CatalogTrack;
 export type Status = PlayerState;
+/** The Video.js media the app plays on. */
+export type Media = MOQtailVideoElement | MOQtailCanvasElement;
 
 /** Player features the sidebar toggles; each change reloads the player. */
 export interface Features {
   ssts: boolean;
   switchFrom: boolean;
-  /** Plays on a canvas through the player API, since `<moqtail-video>` can't yet. */
-  canvas: boolean;
+  /** Tries `<moqtail-canvas>` first, which plays LOC, and `<moqtail-video>` when it fails. */
+  preferLoc: boolean;
 }
 
 export interface PresetNamespace {

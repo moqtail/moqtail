@@ -29,7 +29,7 @@ import { CatalogElement } from '@/player/elements/catalog/element'
 import { LiveBufferController } from '@/player/plugins/buffer/live'
 import { MOQtailCanvasElement, MOQtailVideoElement, defineMOQtailElements } from '@/player/component'
 import { ch07, ch07_vod, describe, expect, test, testsrc, warmUp } from './harness/test'
-import { playerOptions } from './harness/thread'
+import { playerOptions, preferWorker } from './harness/thread'
 
 const TIMEOUT = 20_000
 const elements: (MOQtailVideoElement | MOQtailCanvasElement)[] = []
@@ -382,7 +382,30 @@ describe('canvas component', () => {
     expect(el.paused).toBe(true)
   })
 
-  test('each load draws on a fresh canvas that keeps the settings; volume and muted last across players', async () => {
+  test('autoplay set after src, in markup order, plays', async () => {
+    const el = createCanvas({ src: testsrc.uri(), autoplay: '' })
+    await next(el, 'playing')
+    expect(el.paused).toBe(false)
+  })
+
+  test('a canvas the playout sink cannot draw on fires error, and none of the events of one it can', async () => {
+    const el = createCanvas()
+    // Another context fails the playout sink, after the sink exists in a worker run
+    const canvas = document.createElement('canvas')
+    canvas.slot = 'media'
+    canvas.getContext('bitmaprenderer')
+    const slotted = next(el.shadowRoot!, 'slotchange')
+    el.append(canvas)
+    await slotted
+
+    const events: string[] = []
+    for (const type of ['error', 'loadedmetadata', 'canplay']) el.addEventListener(type, () => events.push(type))
+    el.src = testsrc.uri()
+    await next(el, 'error')
+    expect(events).toEqual(['error'])
+  })
+
+  test('a load after a worker drew draws on a fresh canvas that keeps the settings; volume and muted last across players', async () => {
     const el = createCanvas({ preload: 'auto' })
     const volumechange = next(el, 'volumechange')
     el.volume = 0.5
@@ -397,8 +420,8 @@ describe('canvas component', () => {
     await next(el, 'playing')
 
     const second = el.shadowRoot!.querySelector('canvas')!
-    expect(second).not.toBe(first)
-    expect([first.isConnected, second.getAttribute('part')]).toEqual([false, 'canvas'])
+    expect([second !== first, first.isConnected]).toEqual([preferWorker, !preferWorker])
+    expect(second.getAttribute('part')).toBe('canvas')
     expect([el.autoplay, el.preload, el.volume, el.muted]).toEqual([true, 'auto', 0.5, true])
   })
 })

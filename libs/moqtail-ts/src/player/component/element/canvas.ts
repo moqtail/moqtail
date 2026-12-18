@@ -33,8 +33,6 @@ export class MOQtailCanvasAdapter extends MOQtailMediaAdapter {
   /** The current player's sink, once it has one; `#abort` removes the listeners on it. */
   #sink: MediaSinkElement | undefined
   #abort: AbortController | undefined
-  /** The canvas the last player was given. */
-  #drawn: HTMLVideoTargetLike | null = null
   /** The copy that took the attached target's place. */
   #replaced: { target: HTMLVideoTargetLike | null; canvas: HTMLVideoTargetLike } | undefined
   #volume = 1
@@ -106,6 +104,21 @@ export class MOQtailCanvasAdapter extends MOQtailMediaAdapter {
     this.#volumeChanged()
   }
 
+  override get autoplay(): boolean {
+    return super.autoplay
+  }
+
+  /** Also starts a player still loading, as a `<video>`'s native autoplay does when markup sets it after `src`. */
+  override set autoplay(value: boolean) {
+    super.autoplay = value
+
+    const state = this.player?.state
+    if (value && (state === 'idle' || state === 'connecting')) {
+      // A failure is the `error` event, or a blocked autoplay
+      void this.play().catch(() => {})
+    }
+  }
+
   override pause(): void {
     // Rejects only without a sink, before the player's init() or after its destroy()
     void this.player?.pause().catch(() => {})
@@ -122,8 +135,6 @@ export class MOQtailCanvasAdapter extends MOQtailMediaAdapter {
     const player = this.player
     if (!player) return
 
-    this.#drawn = this.target
-    // The sink exists from the first state init() sets
     player.on('statechange', () => this.#watch(player))
     this.dispatchEvent(new MOQtailMediaEvent('loadstart'))
   }
@@ -139,10 +150,10 @@ export class MOQtailCanvasAdapter extends MOQtailMediaAdapter {
     return target
   }
 
-  /** A worker keeps the canvas it was given, so a player after the first draws on a copy put in its place. */
+  /** A worker keeps the canvas it was given, so the next player draws on a copy put in its place. */
   #replaceDrawn(): void {
     const canvas = this.target
-    if (!(canvas instanceof HTMLCanvasElement) || canvas !== this.#drawn) return
+    if (!(canvas instanceof HTMLCanvasElement) || !transferred(canvas)) return
 
     // The settings the adapter forwards, such as `autoplay`, are properties on the canvas
     const copy = Object.assign(canvas.cloneNode(), canvas)
@@ -154,6 +165,8 @@ export class MOQtailCanvasAdapter extends MOQtailMediaAdapter {
   #watch(player: MOQtailPlayer): void {
     const sink = player.mediaSink
     if (player !== this.player || !sink || sink === this.#sink) return
+    // A failed init reaches `error` with its sink already created
+    if (!CAN_PLAY.has(player.state)) return
 
     this.#unwatch()
     this.#sink = sink
@@ -180,6 +193,17 @@ export class MOQtailCanvasAdapter extends MOQtailMediaAdapter {
   #volumeChanged(): void {
     this.#sink?.setVolume?.(this.#gain)
     this.dispatchEvent(new MOQtailMediaEvent('volumechange'))
+  }
+}
+
+/** Whether the canvas's control went to a worker: then a size change throws (HTML canvas, placeholder mode). */
+function transferred(canvas: HTMLCanvasElement): boolean {
+  try {
+    // Otherwise this only clears the bitmap, which a reload does anyway
+    canvas.width = canvas.width
+    return false
+  } catch {
+    return true
   }
 }
 

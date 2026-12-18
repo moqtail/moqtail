@@ -190,7 +190,8 @@ export function App() {
   }, []);
 
   // A player that can't start (a bad URL, an unreachable relay) is reported here. A canvas that
-  // can't start, such as on a stream without LOC, connects again on the video; one that played reports.
+  // can't play the source, such as a stream without LOC, connects again on the video. One that
+  // played, or failed on the network as the video would too, reports.
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -204,7 +205,10 @@ export function App() {
       video.addEventListener(type, listener, { signal });
     }
     const onError = () => {
-      if (canvas && !played) {
+      const code = video.error?.code;
+      const unplayable =
+        code === MediaError.MEDIA_ERR_DECODE || code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
+      if (canvas && !played && unplayable) {
         logger.info(
           'app',
           `<moqtail-canvas> failed (${video.error?.message}), trying <moqtail-video>`,

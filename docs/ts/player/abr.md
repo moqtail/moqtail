@@ -182,7 +182,8 @@ import { MOQtailPlayer, liveBuffer, ssts } from 'moqtail/player'
 const player = new MOQtailPlayer({ plugins: [ssts(), liveBuffer(), abr()] })
 ```
 
-- The plugin offers its algorithms at setup, most preferred first: `SSTS_ALGORITHMS` (`0n` and `0xff01n`) by default, or your own with `ssts({ algorithms })`.
+- The plugin offers its algorithms at setup, most preferred first: `SSTS_ALGORITHMS` (`{ algorithmId: 0n }` and `{ algorithmId: 0xff04n }`) by default, or your own with `ssts({ algorithms })`.
+- Each algorithm takes its own options, which go into every assignment that uses it. For example, `ssts({ algorithms: [{ algorithmId: 0xff04n, subscriberBufferMs: 400n, rhoPct: 25n }, { algorithmId: 0n }] })` prefers backpressure with a 400 ms latency budget, and falls back to the default algorithm, which takes no options.
 - It is active only when the relay accepts one of them. The MOQtail relay does when `ssts_enable` is true in its [configuration file](/relay/reference/config). Otherwise the player plays as if the plugin weren't listed, and `abr()` picks the rendition.
 - SSTS sources switch themselves, so the player doesn't attach the `abr()` controller to them.
 - Picking one rendition by hand pins the relay to it, as above.

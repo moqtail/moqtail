@@ -20,6 +20,7 @@ An MSF catalog is a JSON document published on a track of its own, usually named
       "role": "video",
       "isLive": true,
       "altGroup": 1,
+      "initRef": "video-1080p",
       "codec": "avc1.640028",
       "bitrate": 6000000,
       "width": 1920,
@@ -32,6 +33,7 @@ An MSF catalog is a JSON document published on a track of its own, usually named
       "role": "video",
       "isLive": true,
       "altGroup": 1,
+      "initRef": "video-480p",
       "codec": "avc1.64001f",
       "bitrate": 1500000,
       "width": 854,
@@ -43,11 +45,18 @@ An MSF catalog is a JSON document published on a track of its own, usually named
       "packaging": "cmaf",
       "role": "audio",
       "isLive": true,
+      "initRef": "audio",
       "codec": "mp4a.40.2",
+      "bitrate": 128000,
       "samplerate": 48000,
       "channelConfig": "2",
       "lang": "en"
     }
+  ],
+  "initDataList": [
+    { "id": "video-1080p", "type": "inline", "data": "AAAAHGZ0eXBjbWYy..." },
+    { "id": "video-480p", "type": "inline", "data": "AAAAHGZ0eXBjbWYy..." },
+    { "id": "audio", "type": "inline", "data": "AAAAHGZ0eXBjbWYy..." }
   ]
 }
 ```
@@ -64,7 +73,7 @@ The catalog track is a track like any other, so it changes over time. Object 0 o
 
 **Init data.** A decoder needs its configuration before the first frame: for CMAF the CMAF Header (the init segment), for LOC the codec configuration bytes. A track's `initRef` names an entry in the catalog's `initDataList`, which holds the bytes inline or says which track or object property carries them.
 
-**Timelines.** A media timeline track maps media time to locations and wallclock time, which the player uses to seek and to measure latency. Event timelines carry timed records. The built-in one is the SAP timeline of CMSF, which gives each object's stream access point type and earliest presentation time.
+**Timelines.** A media timeline track maps media time to locations and wallclock time, which the player uses to seek and to measure latency. Event timelines carry timed records. The built-in one is the SAP timeline of CMSF, which gives each object's stream access point type and the presentation time from which playback can start there.
 
 ## Packaging
 
@@ -72,7 +81,7 @@ The `packaging` field of a track says what its objects hold.
 
 **LOC**, the Low Overhead Media Container, puts one encoded frame in each object, with no container around it. What a decoder needs rides in LOC properties next to the payload: a timestamp, an optional timescale, the codec string and the decoder configuration. The frames go straight to WebCodecs. Without a timescale, timestamps are microseconds since the Unix epoch, so audio and video share one clock, which the `<canvas>` sink uses to keep them in sync.
 
-**CMAF**, as the CMAF Streaming Format (CMSF) uses it, puts a CMAF chunk in each object: a `moof` box and its `mdat`. The init segment comes from the catalog or a property. These are the bytes Media Source Extensions (MSE) take, so a CMAF track plays in a `<video>` with no repackaging, live or on demand.
+**CMAF**, as the CMAF Streaming Format (CMSF) uses it, puts one or more CMAF chunks in each object: a `moof` box and its `mdat`. The init segment comes from the catalog or a track property. These are the bytes Media Source Extensions (MSE) take, so a CMAF track plays in a `<video>` with no repackaging, live or on demand.
 
 **LOCMAF** is CMAF with less overhead. Each object replaces the `moof` with a compact header of field values, which the receiver completes from the defaults in the CMAF Header, and later objects in a group can carry only what changed. The player rebuilds the full CMAF chunk from it, so LOCMAF plays wherever CMAF does. When a catalog offers the same media as both, the player prefers LOCMAF.
 

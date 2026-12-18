@@ -31,6 +31,7 @@ use moqtail::model::control::publish_done::PublishDone;
 use moqtail::model::control::publish_namespace::PublishNamespace;
 use moqtail::model::control::request_error::RequestError;
 use moqtail::model::control::request_ok::RequestOk;
+use moqtail::model::control::request_update::RequestUpdate;
 use moqtail::model::control::subscribe_ok::SubscribeOk;
 use moqtail::model::data::constant::{DEFAULT_PUBLISHER_PRIORITY, ObjectStatus};
 use moqtail::model::data::datagram::Datagram;
@@ -238,7 +239,7 @@ async fn serve_request_streams(
                 Err(e) => error!("Data sending failed: {:?}", e),
               }
             }
-            _ = request_cancelled(&mut request_stream) => {
+            _ = answer_until_cancelled(&mut request_stream, &pub_state) => {
               info!("Subscriber cancelled; stopping data delivery");
             }
           }
@@ -640,12 +641,29 @@ fn carries_range_filter(parameters: &[MessageParameter]) -> bool {
 
 async fn refuse_filters(request_stream: &mut ControlStreamHandler, request: &str) {
   info!("Refusing a {request} with Range Filters: this client allows none");
-  let reason = ReasonPhrase::try_new("range filters are not allowed".to_string())
-    .expect("reason within length limit");
-  let err = RequestError::new(RequestErrorCode::InvalidFilter, 0, reason);
-  if let Err(e) = request_stream.send_impl(&err).await {
+  if let Err(e) = request_stream.send_impl(&filters_refused()).await {
     error!("Failed to send RequestError: {:?}", e);
   }
+}
+
+fn filters_refused() -> RequestError {
+  let reason = ReasonPhrase::try_new("range filters are not allowed".to_string())
+    .expect("reason within length limit");
+  RequestError::new(RequestErrorCode::InvalidFilter, 0, reason)
+}
+
+/// The one REQUEST_OK or REQUEST_ERROR a REQUEST_UPDATE is owed. REQUEST_OK carries the
+/// Largest Object: a relay that resumes a paused track answers its waiting subscribers'
+/// SUBSCRIBE_OK from it.
+fn update_answer(update: &RequestUpdate, largest: Option<Location>) -> ControlMessage {
+  if carries_range_filter(&update.parameters) {
+    return ControlMessage::RequestError(Box::new(filters_refused()));
+  }
+  let parameters = largest
+    .map(MessageParameter::new_largest_object)
+    .into_iter()
+    .collect();
+  ControlMessage::RequestOk(Box::new(RequestOk::new(parameters)))
 }
 
 async fn reject_fetch(
@@ -754,11 +772,18 @@ async fn send_fetch_objects(
 }
 
 /// Resolves once the peer cancels the request served on `request_stream`, or the session
-/// ends. Messages it sends, such as a REQUEST_UPDATE, are logged and left alone, and a
-/// FIN only says it sends nothing more: neither cancels the request.
-async fn request_cancelled(request_stream: &mut ControlStreamHandler) {
+/// ends. Each REQUEST_UPDATE is answered, other messages are logged and left alone, and a
+/// FIN only says the peer sends nothing more: none of them cancels the request.
+async fn answer_until_cancelled(request_stream: &mut ControlStreamHandler, published: &Published) {
   loop {
     match request_stream.next_message().await {
+      Ok(ControlMessage::RequestUpdate(update)) => {
+        info!("Answering REQUEST_UPDATE {:?}", update.parameters);
+        let answer = update_answer(&update, published.largest().await);
+        if let Err(e) = request_stream.send(&answer).await {
+          error!("Failed to answer REQUEST_UPDATE: {:?}", e);
+        }
+      }
       Ok(m) => info!("Ignoring {:?} on a request stream", m.get_type()),
       // How the handler reports a FIN, as opposed to a malformed message. Past its FIN
       // the peer can only cancel with STOP_SENDING on our half.
@@ -837,11 +862,11 @@ async fn publish_track(
   }
 
   // Hold the request stream open while objects are delivered on uni streams, and stop
-  // if the subscriber cancels the PUBLISH by resetting it. Anything it sends on the
-  // stream, such as a REQUEST_UPDATE, leaves delivery running.
+  // if the subscriber cancels the PUBLISH by resetting it. A REQUEST_UPDATE is answered
+  // and leaves delivery running.
   let result = tokio::select! {
     result = send_data(connection, track_alias, data_config, published) => Some(result),
-    _ = request_cancelled(&mut request_stream) => {
+    _ = answer_until_cancelled(&mut request_stream, published) => {
       info!("PUBLISH cancelled; stopping data delivery");
       None
     }
@@ -1264,6 +1289,36 @@ mod tests {
       objects_to_send(&loc(5, 3), &loc(9, 2), true),
       (loc(5, 0), loc(9, 2))
     );
+  }
+
+  #[test]
+  fn a_request_update_gets_the_largest_object_or_is_refused_for_range_filters() {
+    use super::{ControlMessage, MessageParameter, RequestUpdate, update_answer};
+    use moqtail::model::parameter::range_filter::RangeFilterKind;
+
+    let forward = RequestUpdate::new(1, vec![MessageParameter::new_forward(true)]);
+    match update_answer(&forward, Some(loc(3, 2))) {
+      ControlMessage::RequestOk(ok) => assert_eq!(
+        ok.parameters,
+        vec![MessageParameter::new_largest_object(loc(3, 2))]
+      ),
+      other => panic!("expected REQUEST_OK, got {other:?}"),
+    }
+    match update_answer(&forward, None) {
+      ControlMessage::RequestOk(ok) => assert!(ok.parameters.is_empty()),
+      other => panic!("expected REQUEST_OK, got {other:?}"),
+    }
+
+    let filtered = RequestUpdate::new(
+      1,
+      vec![MessageParameter::new_range_filter_removal(
+        RangeFilterKind::Subgroup,
+      )],
+    );
+    assert!(matches!(
+      update_answer(&filtered, None),
+      ControlMessage::RequestError(_)
+    ));
   }
 
   #[test]

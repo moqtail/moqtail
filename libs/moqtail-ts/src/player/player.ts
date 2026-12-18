@@ -1107,8 +1107,8 @@ if (import.meta.vitest) {
             s.emit('nomorepads')
           },
         })
-      const video = { codec: 'avc1.64001f', framerate: 30 }
-      const audio = { codec: 'opus', samplerate: 48_000, channelConfig: '2' }
+      const video = { codec: 'avc1.64001f', framerate: 30, bitrate: 1, initRef: 'init' }
+      const audio = { codec: 'opus', samplerate: 48_000, channelConfig: '2', bitrate: 1, initRef: 'init' }
       const tracks = ['cmaf', 'loc'].flatMap((packaging) => [
         { name: `v_${packaging}`, packaging, role: 'video', altGroup: 1, isLive: true, ...video },
         { name: `a_${packaging}`, packaging, role: 'audio', altGroup: 2, isLive: true, ...audio },
@@ -1122,7 +1122,8 @@ if (import.meta.vitest) {
         const init = player.source(URL).sink(sink).init()
         await settle()
 
-        const json = JSON.stringify({ version: 'draft-01', tracks })
+        const initDataList = [{ id: 'init', type: 'inline', data: btoa('init') }]
+        const json = JSON.stringify({ version: 'draft-01', tracks, initDataList })
         fakes.clients[0]!.last.push(testObject('catalog', 0, 0, new TextEncoder().encode(json)))
         await init
         return player

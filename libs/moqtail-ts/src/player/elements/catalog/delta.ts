@@ -114,7 +114,16 @@ if (import.meta.vitest) {
   const { parseCatalog } = await import('./parse')
   const ctx: ParseContext = { namespace: Tuple.fromUtf8Path('live'), variables: {} }
   const bytes = (json: unknown) => new TextEncoder().encode(JSON.stringify(json))
-  const video = { name: 'video', packaging: 'cmaf', role: 'video', isLive: true, initRef: 'i', bitrate: 1 }
+  const video = {
+    name: 'video',
+    packaging: 'cmaf',
+    role: 'video',
+    isLive: true,
+    initRef: 'i',
+    codec: 'avc1.64001f',
+    bitrate: 1,
+    framerate: 30,
+  }
   const base = parseCatalog(
     bytes({
       version: 'draft-01',
@@ -137,7 +146,7 @@ if (import.meta.vitest) {
     test('adds, clones, and updates in order', () => {
       const { catalog } = delta(
         { op: 'update', tracks: [{ parentName: 'video', bitrate: 4, name: 'renamed' }] },
-        { op: 'add', tracks: [{ ...video, name: 'extra', namespace: 'other', initRef: undefined }] },
+        { op: 'add', tracks: [{ ...video, name: 'extra', namespace: 'other' }] },
         { op: 'clone', tracks: [{ parentName: 'video', name: 'video-720', width: 1280 }] },
       )
 

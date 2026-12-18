@@ -43,6 +43,7 @@ const IN_PLACE = new Set([
   'accessibleWindowTime',
   'maxGrpSapStartingType',
   'maxObjSapStartingType',
+  'emsg',
   'generatedAt',
 ])
 /** The identity, compared through the key, and the template, which never changes (MSF 7.4.2). */

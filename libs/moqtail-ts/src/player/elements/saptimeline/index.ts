@@ -14,18 +14,21 @@
  * limitations under the License.
  */
 
-/** The SAP type timeline of CMSF 3.6, the only built-in event timeline. */
+/** The SAP type timeline of CMSF 3.8, the only built-in event timeline. */
 
 import { defineElement } from '@/player/element/define'
 import { eventTimelineCapabilities, EventTimelineElement, type TimelineRecord } from '@/player/element/event_timeline'
 
 export const SAP_EVENT_TYPE = 'org.ietf.moq.cmsf.sap'
 
-/** A record whose `data` is `[sapType, ept]`, the earliest presentation time in milliseconds. */
+/**
+ * A record whose `data` is `[sapType, time]`, the time in milliseconds: T_SAP, or for SAP
+ * type 0 the earliest presentation time.
+ */
 export type SapRecord = TimelineRecord & { L: NonNullable<TimelineRecord['L']>; data: [number, number] }
 
 export class SapTimelineElement extends EventTimelineElement {
-  // CMSF 3.6.2 accumulates records per group
+  // CMSF 3.8.3: an independent timeline starts each group, incremental updates follow
   protected readonly incremental = true
   readonly #records: SapRecord[] = []
 
@@ -34,7 +37,7 @@ export class SapTimelineElement extends EventTimelineElement {
     return this.#records
   }
 
-  /** A location-indexed record whose `data` is valid SAP data (CMSF 3.6.1). */
+  /** A location-indexed record whose `data` is valid SAP data (CMSF 3.8.1). */
   protected override parseRecord(raw: Record<string, unknown>): SapRecord | undefined {
     const record = super.parseRecord(raw)
     if (!record?.L || !isSapData(record.data, record.L.object === 0n)) return undefined
@@ -49,7 +52,7 @@ export class SapTimelineElement extends EventTimelineElement {
   }
 }
 
-/** `[sapType, ept]`: SAP type 0 to 3, and 1 or 2 for an object that starts a group (CMSF 3.6.1). */
+/** `[sapType, time]`: SAP type 0 to 3, and 1 or 2 for an object that starts a group (CMSF 3.8.1). */
 function isSapData(data: unknown, startsGroup: boolean): data is [number, number] {
   if (!Array.isArray(data) || data.length !== 2 || !data.every(Number.isInteger)) return false
   const [type] = data as [number, number]
@@ -74,7 +77,7 @@ if (import.meta.vitest) {
   const { testChain, testSource, settle, track } = await import('@/player/testing/elements')
   type TimelineEvent = import('@/player/element/event_timeline').TimelineEvent
 
-  test('the CMSF 3.6.2 example; invalid SAP types are dropped', async () => {
+  test('the CMSF 3.8.4 example; invalid SAP types are dropped', async () => {
     const client = new FakeClient()
     let sap: SapTimelineElement | undefined
     const sapTrack = { ...track('sap'), packaging: 'eventtimeline', eventType: SAP_EVENT_TYPE }
@@ -104,21 +107,21 @@ if (import.meta.vitest) {
 
     client.last.push(
       object(0, 0, [{ L: [0, 0], data: [2, 0] }]),
-      object(0, 1, [{ L: [0, 60], data: [3, 2100] }]),
+      object(0, 1, [{ L: [0, 60], data: [2, 2000] }]),
       object(1, 0, [
         { L: [0, 0], data: [2, 0] },
-        { L: [0, 60], data: [3, 2100] },
+        { L: [0, 60], data: [2, 2000] },
         { L: [1, 0], data: [3, 4000] }, // a group starts with SAP type 1 or 2
         { L: [1, 30], data: [4, 5000] },
-        { L: [1, 60], data: [3, 6100] },
+        { L: [1, 60], data: [2, 6000] },
       ]),
     )
 
     await settle()
     const show = (r: TimelineRecord) => `${r.L?.group}.${r.L?.object} ${String(r.data)}`
 
-    expect(events.map((e) => show(e.record))).toEqual(['0.0 2,0', '0.60 3,2100', '1.60 3,6100'])
-    expect(sap!.records.map(show)).toEqual(['0.0 2,0', '0.60 3,2100', '1.60 3,6100'])
+    expect(events.map((e) => show(e.record))).toEqual(['0.0 2,0', '0.60 2,2000', '1.60 2,6000'])
+    expect(sap!.records.map(show)).toEqual(['0.0 2,0', '0.60 2,2000', '1.60 2,6000'])
     expect(warnings).toEqual(['Dropped 2 malformed record(s) of event timeline "sap"'])
   })
 }

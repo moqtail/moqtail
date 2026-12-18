@@ -15,6 +15,7 @@
  */
 
 export * from './ml'
+export * from './swma'
 
 // The default: the controller that performs best, which can change between releases
 export { mlAbr as abr } from './ml'

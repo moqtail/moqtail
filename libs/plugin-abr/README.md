@@ -2,10 +2,11 @@
 
 ABR controllers for the MOQtail player. Each picks the video rendition of live streams.
 
-| Entry                    | Exports                                                           |
-| ------------------------ | ----------------------------------------------------------------- |
-| `@moqtail/plugin-abr`    | every controller below, and `abr()`: the default, `mlAbr()` today |
-| `@moqtail/plugin-abr/ml` | `mlAbr()` and `MlAbrController`, the neural network controller    |
+| Entry                      | Exports                                                           |
+| -------------------------- | ----------------------------------------------------------------- |
+| `@moqtail/plugin-abr`      | every controller below, and `abr()`: the default, `mlAbr()` today |
+| `@moqtail/plugin-abr/ml`   | `mlAbr()` and `MlAbrController`, the neural network controller    |
+| `@moqtail/plugin-abr/swma` | `swmaAbr()` and `SwmaAbrController`, a throughput rule            |
 
 ```ts
 import { abr } from '@moqtail/plugin-abr'
@@ -94,3 +95,20 @@ hash of the feature names, then int4 weights with f16 scales per layer, optional
 compressed. A model trained on another feature list is rejected at load. If the model doesn't
 load, ABR stays idle. Changing `features()` or the feature list means training a new model and
 bumping `FEATURES_VERSION`. `model.ts` is generated.
+
+## SWMA controller (`src/swma`)
+
+A throughput rule. It samples the link on each group's keyframe, when the keyframe arrives over
+more than one read, and averages the last two samples. Three estimates within 5 s above `up` (1.8)
+times the playing bitrate move it up, after a 15 s cool-off; three below `down` (1.2) move it down,
+to the lowest rendition when no lower one fits. Five skipped groups within 5 s send it to the
+lowest. It starts at the lowest rendition. `rule.ts` holds the rule apart from the player.
+
+```ts
+import { swmaAbr } from '@moqtail/plugin-abr/swma'
+
+new MOQtailPlayer({ plugins: [liveBuffer(), swmaAbr({ up: 1.8, down: 1.2 })] })
+```
+
+A keyframe that arrives in one read can't be timed. On a link much faster than the stream most
+do, so one of 4,800 bytes or more counts as a high signal, and moves up one rendition at a time.

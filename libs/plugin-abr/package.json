@@ -1,6 +1,6 @@
 {
   "name": "@moqtail/plugin-abr",
-  "version": "0.18.0",
+  "version": "0.18.1",
   "description": "Adaptive bitrate controllers for the MOQtail player",
   "type": "module",
   "sideEffects": false,

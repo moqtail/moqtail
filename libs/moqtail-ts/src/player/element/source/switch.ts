@@ -305,7 +305,9 @@ export class Switcher {
 
     const set = this.#host.tracks()
     this.#warnIfMisaligned(set)
-    const point = switchPoint(from, track, last.location, set)
+    // Up waits out the next group if it's arriving; down leaves a track arriving too slowly at once
+    const reached = bitrateOf(track) > bitrateOf(from) ? delivery.received : undefined
+    const point = switchPoint(from, track, reached ?? last.location, set)
 
     if (this.#host.options.switchFrom && kind === 'switch' && 'subscribeOk' in current) {
       return this.#soft(track, from, current, point)
@@ -450,6 +452,43 @@ if (import.meta.vitest) {
     expect(c.trace()).toEqual(['props live,mimeType,track', '1.0', '1.1', '1.2', 'props track', '2.0'])
     expect(c.renditions).toEqual(['v2'])
     expect(c.source.getRenditions().find((r) => r.active)?.id).toBe('v2')
+  })
+
+  test('live default: a switch up plays out the next group if it is arriving, and no later one', async () => {
+    const header = { direction: 'in', streamId: 1, at: 0, kind: 'header', stream: 'subgroup', trackAlias: 0n } as const
+    const set = [cmafTrack('v1', { bitrate: 1_000_000 }), cmafTrack('v2', { bitrate: 2_000_000 })]
+
+    // Group 2's stream opened, but none of it reached the pipeline yet
+    const next = await playing(set)
+    next.client.emit('dataevent', { ...header, groupId: 2n })
+    void next.source.switch('v2')
+    await flush()
+    expect(next.requests()).toEqual(['subscribe v1 next', 'subscribe v2 3.0-', 'update 0 1.0-2'])
+
+    // Groups up to 4 opening means a backlog: only group 2 plays out
+    const backlog = await playing(set)
+    backlog.client.emit('dataevent', { ...header, groupId: 4n })
+    void backlog.source.switch('v2')
+    await flush()
+    expect(backlog.requests()).toEqual(['subscribe v1 next', 'subscribe v2 3.0-', 'update 0 1.0-2'])
+  })
+
+  test('live default: a switch down leaves at the next group even when that one is arriving', async () => {
+    const c = await playing([cmafTrack('v1', { bitrate: 1_000_000 }), cmafTrack('v2', { bitrate: 2_000_000 })])
+    const switched = c.source.switch('v2')
+    await flush()
+    const [old, up] = c.client.requests
+    old!.push(mediaObject(1, 2), mediaObject(2, 0))
+    up!.push(v2(2, 0))
+    await switched
+
+    // v2's group 3 is arriving, but going down doesn't wait for it
+    const header = { direction: 'in', streamId: 1, at: 0, kind: 'header', stream: 'subgroup', trackAlias: 1n } as const
+    c.client.emit('dataevent', { ...header, groupId: 3n })
+    void c.source.switch('v1')
+    await flush()
+
+    expect(c.requests().slice(-2)).toEqual(['subscribe v1 3.0-', 'update 1 2.0-2'])
   })
 
   test('live fast switch: the target joins at its switch point, the old one ends with its End Group', async () => {

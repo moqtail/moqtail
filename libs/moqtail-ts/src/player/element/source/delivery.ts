@@ -20,6 +20,7 @@
  */
 
 import type { MOQtailClient } from '@/client/client'
+import type { DataEvent } from '@/client/data_event'
 import type {
   FetchOptions,
   FetchResult,
@@ -163,6 +164,8 @@ export class Delivery {
   /** The track whose init data the pad carries. */
   #initFor: string | undefined
   #last: { track: string; location: Location } | undefined
+  /** The latest group of a subscription whose data stream has opened, though nothing of it may be read yet. */
+  #arriving: { requestId: bigint; group: bigint } | undefined
   /** The request being read, and the client it was sent on. */
   #current: { client: MOQtailClient; accepted: Accepted } | undefined
   /** A subscription a new request replaces, ended once that one is answered. */
@@ -207,11 +210,26 @@ export class Delivery {
     context.signal.addEventListener('abort', () => {
       this.#retire()
       this.#listening?.off('orderinggap', this.#gapped)
+      this.#listening?.off('dataevent', this.#arrived)
     })
   }
 
   get last(): { track: string; location: Location } | undefined {
     return this.#last
+  }
+
+  /**
+   * Where the track being read has got to: `last`, or the start of the next group once it is
+   * arriving. A switch point there would drop that group and request it again. Not further:
+   * groups beyond it mean a backlog, which a switch, down most likely, should cut short.
+   */
+  get received(): Location | undefined {
+    const last = this.#last?.location
+    const arriving = this.#arriving
+    if (!last || !arriving || arriving.requestId !== this.#current?.accepted.requestId) return last
+    if (arriving.group <= last.group) return last
+
+    return new Location(last.group + 1n, 0n)
   }
 
   get current(): Accepted | undefined {
@@ -297,7 +315,9 @@ export class Delivery {
 
         if (client !== this.#listening) {
           this.#listening?.off('orderinggap', this.#gapped)
+          this.#listening?.off('dataevent', this.#arrived)
           client.on('orderinggap', this.#gapped)
+          client.on('dataevent', this.#arrived)
           this.#listening = client
           this.#gaps.clear() // another session numbers its requests anew
         }
@@ -498,6 +518,19 @@ export class Delivery {
   readonly #gapped = (requestId: bigint, from: Location, to: Location): void => {
     const resume = to.object === 0n ? to : new Location(to.group + 1n, 0n)
     this.#gaps.get(requestId)?.push({ from, resume })
+  }
+
+  /** Notes a group of the subscription being read whose data stream opened. */
+  readonly #arrived = (event: DataEvent): void => {
+    if (event.direction !== 'in' || event.kind !== 'header' || event.groupId === undefined) return
+
+    const accepted = this.#current?.accepted
+    if (!accepted || !('subscribeOk' in accepted) || event.trackAlias !== accepted.subscribeOk.trackAlias) return
+
+    const arriving = this.#arriving
+    if (arriving?.requestId === accepted.requestId && arriving.group >= event.groupId) return
+
+    this.#arriving = { requestId: accepted.requestId, group: event.groupId }
   }
 
   /** Whether an object of `requestId` at `location` falls in a span an `orderinggap` skips. */

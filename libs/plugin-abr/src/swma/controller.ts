@@ -16,15 +16,8 @@
 
 import type { DataObjectEvent } from 'moqtail/client'
 import type { Location } from 'moqtail/model'
-import {
-  eachClient,
-  followData,
-  parseMsfUrl,
-  type AbrController,
-  type MOQtailPlayer,
-  type Rendition,
-} from 'moqtail/player'
-import { seconds, videoLadder, type Ladder } from '../ladder'
+import { eachClient, followData, type AbrController, type MOQtailPlayer, type Rendition } from 'moqtail/player'
+import { inLadder, seconds, videoLadder, type Ladder } from '../ladder'
 import { SKIPS, SwmaRule, type Move } from './rule'
 
 /** @public What the controller did on an estimate or a skipped group, for logging. */
@@ -203,10 +196,6 @@ export class SwmaAbrController implements AbrController {
     })
     return true
   }
-}
-
-function inLadder(ladder: Ladder, track: string): boolean {
-  return ladder.renditions.some((r) => (r.ladder ?? [parseMsfUrl(r.src).track]).includes(track))
 }
 
 if (import.meta.vitest) {

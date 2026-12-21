@@ -9,7 +9,7 @@ In this tutorial you run a MOQtail relay on your machine. You then use the Rust 
 ## What you need
 
 - [mkcert](https://github.com/FiloSottile/mkcert#installation), to make a certificate.
-- Docker. The relay image is built for `linux/amd64`; on other machines, step 2 shows how to run the relay from source.
+- Docker. The relay image is built for `linux/amd64` and `linux/arm64`; on other machines, step 2 shows how to run the relay from source.
 - Git and a recent stable [Rust](https://www.rust-lang.org/tools/install) toolchain, to build the CLI client.
 
 You use three terminals: one for the relay, one for the publisher and one for the subscriber.

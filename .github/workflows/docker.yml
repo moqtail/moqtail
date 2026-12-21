@@ -28,70 +28,47 @@ concurrency:
 
 jobs:
   publish:
-    name: Build and Publish ${{ matrix.image }} Image
+    name: Publish ${{ matrix.image }} Image
     if: ${{ github.repository == 'moqtail/moqtail' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: relay
-            description: IETF-compliant MOQtail relay container image
-          - image: client
-            description: MOQtail test and load-testing client container image
-    env:
-      IMAGE_NAME: ghcr.io/moqtail/${{ matrix.image }}
-      RELEASE: ${{ startsWith(github.ref, format('refs/tags/{0}@', matrix.image)) }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ghcr.io
+        # A release tag publishes only its own image.
+        image: ${{ fromJSON(startsWith(github.ref, 'refs/tags/relay@') && '["relay"]' || startsWith(github.ref, 'refs/tags/client@') && '["client"]' || '["relay","client"]') }}
+    # Builds each platform on a native runner and merges them into one manifest.
+    uses: docker/github-builder/.github/workflows/build.yml@d05aa2abdc70e01efba93e917b2f135d31e5151e # v1.22.0
+    permissions:
+      contents: read
+      id-token: write # signs the attestations and cache entries
+      packages: write
+    with:
+      output: image
+      push: true
+      target: ${{ matrix.image }}
+      platforms: linux/amd64,linux/arm64
+      # The Git context drops .git, which the relay's build.rs reads for its version.
+      build-args: BUILDKIT_CONTEXT_KEEP_GIT_DIR=1
+      cache: true
+      cache-mode: max
+      meta-images: ghcr.io/moqtail/${{ matrix.image }}
+      meta-tags: |
+        type=ref,event=branch
+        type=sha,enable=${{ startsWith(github.ref, 'refs/heads/') }}
+        type=match,pattern=^${{ matrix.image }}@(.*)$,group=1,enable=${{ startsWith(github.ref, 'refs/tags/') }}
+        type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') }}
+      set-meta-labels: true
+      set-meta-annotations: true
+      meta-labels: &oci |
+        org.opencontainers.image.title=${{ matrix.image }}
+        org.opencontainers.image.description=${{ matrix.image == 'relay' && 'IETF-compliant MOQtail relay container image' || 'MOQtail test and load-testing client container image' }}
+        org.opencontainers.image.url=https://github.com/moqtail/moqtail
+        org.opencontainers.image.source=https://github.com/moqtail/moqtail
+      meta-annotations: *oci
+    secrets:
+      registry-auths: |
+        - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=branch
-            type=sha,enable=${{ startsWith(github.ref, 'refs/heads/') }}
-            type=match,pattern=^${{ matrix.image }}@(.*)$,group=1,enable=${{ env.RELEASE }}
-            type=raw,value=latest,enable=${{ env.RELEASE }}
-          labels: |
-            org.opencontainers.image.title=${{ matrix.image }}
-            org.opencontainers.image.description=${{ matrix.description }}
-            org.opencontainers.image.url=https://github.com/moqtail/moqtail
-            org.opencontainers.image.source=https://github.com/moqtail/moqtail
-
-      - name: Build and push ${{ matrix.image }} image
-        if: ${{ steps.meta.outputs.tags != '' }}
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: Dockerfile
-          target: ${{ matrix.image }}
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: |
-            type=gha,scope=relay
-            type=gha,scope=client
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
 
   cleanup:
     name: Remove Untagged ${{ matrix.image }} Images
@@ -113,3 +90,5 @@ jobs:
           owner: moqtail
           package: ${{ matrix.image }}
           delete-untagged: true
+          # Spares the per-platform images another run pushed and has not merged yet.
+          older-than: 1 hour

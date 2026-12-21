@@ -10,7 +10,7 @@ Either way, the relay needs a TLS certificate and key in PEM files. To make them
 
 ## Run the container image
 
-The image is `ghcr.io/moqtail/relay`, built for `linux/amd64`.
+The image is `ghcr.io/moqtail/relay`, built for `linux/amd64` and `linux/arm64`.
 
 ```sh
 docker run --rm \

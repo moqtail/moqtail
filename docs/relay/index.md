@@ -31,7 +31,7 @@ The MOQtail relay sits between publishers and subscribers. A publisher sends a t
 | ALPN          | `h3` for WebTransport, `moqt-22` for raw QUIC                        |
 | Relay port    | UDP 4433, on every IPv4 and IPv6 address (`[::]:4433`)               |
 | HTTP API      | TCP `127.0.0.1:4480`, when `api.enable` is on                        |
-| Container     | `ghcr.io/moqtail/relay`, for `linux/amd64`                           |
+| Container     | `ghcr.io/moqtail/relay`, for `linux/amd64` and `linux/arm64`         |
 | Older drafts  | The `draft-14`, `draft-16` and `draft-18` branches of the repository |
 
 A relay speaks one MOQT draft and refuses a client that offers only other versions.

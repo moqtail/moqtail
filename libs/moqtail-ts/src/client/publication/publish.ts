@@ -217,6 +217,24 @@ export class PublishPublication {
   }
 
   /**
+   * Closes the stream carrying `group`, if one is open.
+   */
+  async #closeGroupStream(group: bigint): Promise<void> {
+    await this.#lock.acquire()
+    try {
+      const stream = this.#streams.get(group)
+      if (stream) {
+        this.#streams.delete(group)
+        await stream.close()
+      }
+    } catch (err) {
+      logger.warn('publication/publish', 'error in closing stream: id, group, err', this.#id, group, err)
+    } finally {
+      await this.#lock.release()
+    }
+  }
+
+  /**
    * Publishes MOQT objects to the relay as they become available.
    * Handles stream creation, object writing, and stream closure.
    * @throws :{@link InternalError} If the track does not support live content.
@@ -310,30 +328,11 @@ export class PublishPublication {
           await this.#lock.release()
         }
 
-        // Close previous group's stream if the group ID has incremented
+        // Nothing follows on this stream; left open, a quiet track idles it into the relay's timeout
+        if (obj.isEndOfGroup() || obj.isEndOfTrack()) await this.#closeGroupStream(obj.location.group)
+
         if (this.latestLocation && this.latestLocation.group !== obj.location.group) {
-          const prevGroup = this.latestLocation.group
-          try {
-            await this.#lock.acquire()
-            const prevStream = this.#streams.get(prevGroup)
-            if (prevStream) {
-              try {
-                await prevStream.close()
-              } catch (err) {
-                logger.warn('publication/publish', 'error in closing stream', prevGroup, err)
-              }
-              this.#streams.delete(prevGroup)
-            }
-            await this.#lock.release()
-          } catch (err) {
-            logger.warn(
-              'publication/publish',
-              'error in closing stream: id, latestLocation.group, err',
-              this.#id,
-              this.latestLocation.group,
-              err,
-            )
-          }
+          await this.#closeGroupStream(this.latestLocation.group)
         }
 
         await this.#lock.acquire()
@@ -351,9 +350,35 @@ if (import.meta.vitest) {
   const { describe, test, expect, vi } = import.meta.vitest
   const { LiveTrackSource } = await import('@/client/track/content_source')
   const { FrozenByteBuffer } = await import('@/model/common/byte_buffer')
-  const { ObjectForwardingPreference, SubgroupHeaderType } = await import('@/model/data/constant')
+  const { ObjectForwardingPreference, ObjectStatus, SubgroupHeaderType } = await import('@/model/data/constant')
   const { FullTrackName } = await import('@/model/data/full_track_name')
   const { SubgroupHeader: Header } = await import('@/model/data/subgroup_header')
+
+  describe('PublishPublication stream closing', () => {
+    test('an end-of-group Object closes its stream without waiting for the next group', async () => {
+      const ftn = FullTrackName.tryNew('room/alice', 'signalling')
+      let closed = 0
+      const webTransport = {
+        createUnidirectionalStream: async () => new WritableStream<Uint8Array>({ close: () => void closed++ }),
+      }
+      let source!: ReadableStreamDefaultController<MoqtObject>
+      const live = new LiveTrackSource(new ReadableStream<MoqtObject>({ start: (controller) => (source = controller) }))
+      const track: Track = { fullTrackName: ftn, trackSource: { live }, publisherPriority: 0, trackAlias: 1n }
+      const client = { webTransport, publications: new Map(), emit: () => {} } as unknown as MOQtailClient
+      new PublishPublication(client, track, { requestId: 0n, parameters: [] } as unknown as Publish)
+
+      const at = (object: number) => new Location(5n, BigInt(object))
+      source.enqueue(
+        MoqtObject.newWithPayload(ftn, at(0), 0, ObjectForwardingPreference.Subgroup, 0n, null, new Uint8Array([1])),
+      )
+      await new Promise((r) => setTimeout(r, 20))
+      expect(closed).toBe(0)
+      source.enqueue(
+        MoqtObject.newWithStatus(ftn, at(1), 0, ObjectForwardingPreference.Subgroup, 0n, null, ObjectStatus.EndOfGroup),
+      )
+      await vi.waitFor(() => expect(closed).toBe(1))
+    })
+  })
 
   describe('PublishPublication FIRST_OBJECT', () => {
     const ftn = FullTrackName.tryNew('room/alice', 'video')

@@ -399,7 +399,17 @@ impl Session {
       .close(error_code.to_u32(), msg.as_bytes());
   }
 
-  // TODO: in an error close the connection
+  /// Ends the accept loop. These calls fail only once the connection has ended
+  /// (closed, lost or idle timed out), and then fail at once on every retry, so
+  /// looping again would spin; the connection's own close path cleans up.
+  fn stop_accepting(context: &SessionContext, e: TransportConnectionError) -> Result<()> {
+    info!(
+      "Connection {} ended, stopping stream acceptance: {}",
+      context.connection_id, e
+    );
+    Ok(())
+  }
+
   async fn wait_for_streams(context: Arc<SessionContext>) -> Result<()> {
     info!(
       "wait_for_streams | connection id: {}",
@@ -426,25 +436,16 @@ impl Session {
                 request_stream::accept(ctx, send, recv).await;
               });
             }
-            Err(e) => {
-              error!("Failed to accept bi-stream: {:?}", e);
-            }
+            Err(e) => return Self::stop_accepting(&context, e),
           }
         }
 
         stream = context.connection.accept_uni() => {
+          let stream = match stream {
+            Ok(stream) => stream,
+            Err(e) => return Self::stop_accepting(&context, e),
+          };
           tokio::spawn(async move {
-            let stream = match stream {
-              Ok(stream) => {
-                stream
-              },
-              Err(e) => {
-                // TODO: do we need to close the connection here?
-                error!("Failed to accept unidirectional stream: {:?}", e);
-                return;
-              }
-            };
-
             Self::handle_uni_stream(
               session_context,
               stream,
@@ -459,13 +460,7 @@ impl Session {
           let context_clone = Arc::clone(&context);
           let datagram_bytes = match datagram_result {
             Ok(bytes) => bytes,
-            Err(e) => {
-              if matches!(e, TransportConnectionError::ApplicationClosed) {
-                continue; // Connection closed, exit the loop
-              }
-              error!("Failed to receive datagram from client {}: {:?}", connection_id, e);
-              continue;
-            }
+            Err(e) => return Self::stop_accepting(&context, e),
           };
 
           tokio::spawn(async move {

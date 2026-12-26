@@ -22,6 +22,11 @@ export interface Ladder {
   renditions: Rendition[]
 }
 
+/** A ladder and the rendition playing from it. */
+export interface Playing extends Ladder {
+  playing: Rendition
+}
+
 /** Undefined when there is nothing to choose between, or a bitrate is unknown. */
 export function videoLadder(player: MOQtailPlayer): Ladder | undefined {
   const source = videoSource(player)

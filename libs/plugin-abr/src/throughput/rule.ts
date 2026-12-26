@@ -115,7 +115,12 @@ export class ThroughputRule {
     return this.#decide(ladder, current, wanted, 'fast')
   }
 
-  #decide(ladder: readonly number[], current: number, wanted: number, cause: 'throughput' | 'fast'): Move | undefined {
+  #decide(
+    ladder: readonly number[],
+    current: number,
+    wanted: number,
+    cause: Exclude<Move['cause'], 'history'>,
+  ): Move | undefined {
     const cap = this.#history.cap(ladder)
     // The lowest request of the rules wins, as `getMinSwitchRequest`
     const target = cap !== undefined && cap < wanted ? cap : wanted

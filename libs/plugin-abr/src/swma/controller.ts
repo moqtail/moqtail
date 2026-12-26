@@ -17,7 +17,7 @@
 import type { DataObjectEvent } from 'moqtail/client'
 import type { Location } from 'moqtail/model'
 import { eachClient, followData, type AbrController, type MOQtailPlayer, type Rendition } from 'moqtail/player'
-import { inLadder, seconds, videoLadder, type Ladder } from '../ladder'
+import { inLadder, seconds, videoLadder, type Playing } from '../ladder'
 import { SKIPS, SwmaRule, type Move } from './rule'
 
 /** @public What the controller did on an estimate or a skipped group, for logging. */
@@ -40,10 +40,6 @@ const MIN_SAMPLE_SECONDS = 0.001
 const LONG_TASK_SECONDS = 0.05
 
 const decoder = new TextDecoder()
-
-interface Playing extends Ladder {
-  playing: Rendition
-}
 
 interface Session {
   player: MOQtailPlayer

@@ -16,7 +16,7 @@
 
 import type { DataObjectEvent } from 'moqtail/client'
 import { followData, type AbrController, type MOQtailPlayer, type Rendition } from 'moqtail/player'
-import { inLadder, videoLadder, type Ladder } from '../ladder'
+import { inLadder, videoLadder, type Playing } from '../ladder'
 import { ThroughputRule, type Move } from './rule'
 
 /** @public What the controller did on a group's sample, for logging. */
@@ -26,7 +26,7 @@ export interface ThroughputDecision {
    * Set on a switch: `start` for the move to the lowest rendition on attach, `fast` for a group
    * too fast to time, `history` when the switch history capped it.
    */
-  cause?: 'start' | 'throughput' | 'fast' | 'history'
+  cause?: 'start' | Move['cause']
   /** dash.js's safe average throughput in bits per second, NaN before the first sample. */
   estimate: number
   playing: number
@@ -40,10 +40,6 @@ export interface ThroughputDecision {
  * it in one read.
  */
 const LONG_TASK_SECONDS = 0.05
-
-interface Playing extends Ladder {
-  playing: Rendition
-}
 
 /** One group of a track: its stream, the bytes that came in bursts over the time those took, and its largest object. */
 interface Group {

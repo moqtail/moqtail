@@ -55,7 +55,7 @@ use std::{
 use tokio::sync::Notify;
 use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, mpsc, oneshot};
 use tokio::time::Instant;
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, trace, warn};
 
 /// Token-bucket rate limiter. All streams of one subscriber share a single
 /// bucket so they compete for bandwidth — the QUIC scheduler then drains
@@ -597,20 +597,16 @@ impl MOQTClient {
         );
       }
       Err(e) => {
-        error!(
-          "open_stream |  Failed to write header payload to send stream ({}) connection_id: {}",
-          stream_key, self.connection_id
-        );
-
         // remove this from the streams; releasing through the same path as a
         // concurrent release or reset keeps `on_stream_closed` to one call
         self.release_stream(stream_key).await;
 
+        // The caller logs this, so logging it here too would report it twice.
         return Err(anyhow::anyhow!(
           "Failed to write header payload to send stream ({}): {:?} connection_id: {}",
           stream_key,
-          self.connection_id,
-          e
+          e,
+          self.connection_id
         ));
       }
     };
@@ -649,8 +645,8 @@ impl MOQTClient {
         // Completes when the peer has acknowledged all sent data, retransmitting data as needed.
         let finish_result = stream.finish().await;
         // A subscriber may stop the stream (STOP_SENDING) while this graceful
-        // close is waiting for its FIN-ACK, which makes `finish` return
-        // `ClosedOrStopped`. That is an ordinary cancellation, not a leaked
+        // close is waiting for its FIN-ACK, or drop the connection, which makes
+        // `finish` fail. That is an ordinary cancellation, not a leaked
         // stream: release the switching-set slot either way, or a re-send mark
         // (and the set's depth) survives for the rest of the session and vetoes
         // every later upshift.
@@ -660,36 +656,41 @@ impl MOQTClient {
             self.record_stream_end(quic_stream_id, true, StreamEnd::Fin);
             Ok(true)
           }
-          Err(TransportWriteError::ClosedOrStopped) => {
+          Err(e) if e.is_peer_gone() => {
             debug!(
-              "close_stream | Send stream ({}) was stopped by the peer; treating it as closed",
-              stream_key
+              "close_stream | Send stream ({}) was ended by the peer ({}); treating it as closed",
+              stream_key, e
             );
             Ok(true)
           }
-          Err(e) => {
-            error!(
-              "close_stream | Failed to finish send stream ({}): {:?} connection_id: {}",
-              stream_key, e, self.connection_id
-            );
-            Err(anyhow::anyhow!(
-              "Failed to finish send stream ({}): {:?}",
-              stream_key,
-              e
-            ))
-          }
+          // The caller logs this, so logging it here too would report it twice.
+          Err(e) => Err(anyhow::anyhow!(
+            "Failed to finish send stream ({}): {:?}",
+            stream_key,
+            e
+          )),
         };
       }
 
       tokio::select! {
         finish_result = stream.finish() => {
             self.ssts.on_stream_closed(&stream_key.stream_id).await;
-            if finish_result.is_ok() {
-              self.record_stream_end(quic_stream_id, true, StreamEnd::Fin);
-            }
-            finish_result.map_err(|e| anyhow::anyhow!(
+            match finish_result {
+              Ok(()) => {
+                self.record_stream_end(quic_stream_id, true, StreamEnd::Fin);
+                Ok(true)
+              }
+              Err(e) if e.is_peer_gone() => {
+                debug!(
+                  "close_stream | Send stream ({}) was ended by the peer ({}); treating it as closed",
+                  stream_key, e
+                );
+                Ok(true)
+              }
+              Err(e) => Err(anyhow::anyhow!(
                 "close_stream | Failed to finish ({}): {:?}", stream_key, e
-            )).map(|_| true)
+              )),
+            }
         }
         _ = tokio::time::sleep(timeout) => {
             warn!(
@@ -896,13 +897,10 @@ impl MOQTClient {
           if let TransportWriteError::Stopped(code) = &e {
             self.record_stream_end(stream.id(), false, StreamEnd::StopSending(*code));
           }
-          if matches!(
-            e,
-            TransportWriteError::ClosedOrStopped | TransportWriteError::Stopped(_)
-          ) {
-            warn!(
-              "write_stream_object | Send stream is closed or stopped ({})",
-              stream_key
+          if e.is_peer_gone() {
+            debug!(
+              "write_stream_object | Send stream was ended by the peer ({}): {}",
+              stream_key, e
             );
             drop(stream);
             // The peer stopped the stream, so it is gone even if a close for

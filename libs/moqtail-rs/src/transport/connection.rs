@@ -91,14 +91,27 @@ pub enum TransportWriteError {
   /// The peer asked us to stop with STOP_SENDING and this application error code.
   #[error("stream stopped by the peer with code {0:#x}")]
   Stopped(u64),
+  /// The connection is gone.
+  #[error("not connected")]
+  NotConnected,
   #[error("{0}")]
   Other(String),
+}
+
+impl TransportWriteError {
+  /// Whether the stream had already ended: the peer stopped it, it was already
+  /// closed or reset, or its connection is gone. That is an expected end, not a
+  /// fault on this side.
+  pub fn is_peer_gone(&self) -> bool {
+    !matches!(self, Self::Other(_))
+  }
 }
 
 impl From<wtransport::error::StreamWriteError> for TransportWriteError {
   fn from(e: wtransport::error::StreamWriteError) -> Self {
     use wtransport::error::StreamWriteError as E;
     match e {
+      E::NotConnected => Self::NotConnected,
       E::Closed => Self::ClosedOrStopped,
       E::Stopped(code) => Self::Stopped(code.into_inner()),
       other => Self::Other(format!("{other:?}")),
@@ -110,6 +123,7 @@ impl From<quinn::WriteError> for TransportWriteError {
   fn from(e: quinn::WriteError) -> Self {
     use quinn::WriteError as E;
     match e {
+      E::ConnectionLost(_) => Self::NotConnected,
       E::ClosedStream => Self::ClosedOrStopped,
       E::Stopped(code) => Self::Stopped(code.into_inner()),
       other => Self::Other(format!("{other:?}")),
@@ -634,5 +648,97 @@ mod tests {
   async fn webtransport_reset_code_round_trips() {
     let (client, server) = webtransport_pair().await.expect("webtransport_pair");
     reset_roundtrip(client, server).await;
+  }
+
+  /// A subscriber stopping a stream must read as the peer leaving, not as a fault.
+  async fn write_after_stop_is_peer_gone(client: TransportConnection, server: TransportConnection) {
+    let (mut client_send, _client_recv) = client.open_bi().await.expect("client open_bi");
+    client_send.write_all(b"hello").await.expect("write_all");
+    let (_server_send, mut server_recv) = server.accept_bi().await.expect("server accept_bi");
+    server_recv.stop_by_ref(7);
+    assert_eq!(client_send.stopped().await, Some(7));
+
+    let e = client_send
+      .write_all(b"more")
+      .await
+      .expect_err("write after STOP_SENDING");
+    assert!(matches!(e, TransportWriteError::Stopped(7)), "{e:?}");
+    assert!(e.is_peer_gone());
+    assert!(!TransportWriteError::Other("boom".into()).is_peer_gone());
+  }
+
+  /// A write on a connection the peer has closed must read as the peer leaving.
+  async fn write_after_close_is_peer_gone(
+    client: TransportConnection,
+    server: TransportConnection,
+  ) {
+    let (mut client_send, _client_recv) = client.open_bi().await.expect("client open_bi");
+    client_send.write_all(b"hello").await.expect("write_all");
+    server.close(0, b"bye");
+    client.closed().await;
+
+    let e = client_send
+      .write_all(b"more")
+      .await
+      .expect_err("write after close");
+    assert!(matches!(e, TransportWriteError::NotConnected), "{e:?}");
+    assert!(e.is_peer_gone());
+  }
+
+  /// Once a connection ends, every accept call fails at once. An accept loop that
+  /// retries on error would therefore spin, so it must stop instead.
+  async fn accepts_fail_at_once_after_close(
+    client: TransportConnection,
+    server: TransportConnection,
+  ) {
+    server.close(0, b"bye");
+    client.closed().await;
+
+    let within = std::time::Duration::from_secs(1);
+    let bi = tokio::time::timeout(within, client.accept_bi()).await;
+    assert!(matches!(bi, Ok(Err(_))), "accept_bi must fail at once");
+    let uni = tokio::time::timeout(within, client.accept_uni()).await;
+    assert!(matches!(uni, Ok(Err(_))), "accept_uni must fail at once");
+    let datagram = tokio::time::timeout(within, client.receive_datagram()).await;
+    assert!(
+      matches!(datagram, Ok(Err(_))),
+      "receive_datagram must fail at once"
+    );
+  }
+
+  #[tokio::test]
+  async fn quic_write_after_stop_is_peer_gone() {
+    let (client, server) = quic_pair().await.expect("quic_pair");
+    write_after_stop_is_peer_gone(client, server).await;
+  }
+
+  #[tokio::test]
+  async fn webtransport_write_after_stop_is_peer_gone() {
+    let (client, server) = webtransport_pair().await.expect("webtransport_pair");
+    write_after_stop_is_peer_gone(client, server).await;
+  }
+
+  #[tokio::test]
+  async fn quic_write_after_close_is_peer_gone() {
+    let (client, server) = quic_pair().await.expect("quic_pair");
+    write_after_close_is_peer_gone(client, server).await;
+  }
+
+  #[tokio::test]
+  async fn webtransport_write_after_close_is_peer_gone() {
+    let (client, server) = webtransport_pair().await.expect("webtransport_pair");
+    write_after_close_is_peer_gone(client, server).await;
+  }
+
+  #[tokio::test]
+  async fn quic_accepts_fail_at_once_after_close() {
+    let (client, server) = quic_pair().await.expect("quic_pair");
+    accepts_fail_at_once_after_close(client, server).await;
+  }
+
+  #[tokio::test]
+  async fn webtransport_accepts_fail_at_once_after_close() {
+    let (client, server) = webtransport_pair().await.expect("webtransport_pair");
+    accepts_fail_at_once_after_close(client, server).await;
   }
 }

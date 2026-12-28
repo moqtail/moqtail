@@ -114,10 +114,18 @@ impl Subscription {
       {
         Ok(send_stream) => send_stream,
         Err(e) => {
-          error!(
-            "Failed to open stream {}: {:?} subscriber={} relay_track_id={}",
-            stream_id, e, self.client_connection_id, self.relay_track_id
-          );
+          // A subscriber that has disconnected cannot take new streams; that is expected.
+          if self.subscriber.connection.close_reason().is_some() {
+            debug!(
+              "Subscriber gone, not opening stream {}: {:?} subscriber={} relay_track_id={}",
+              stream_id, e, self.client_connection_id, self.relay_track_id
+            );
+          } else {
+            error!(
+              "Failed to open stream {}: {:?} subscriber={} relay_track_id={}",
+              stream_id, e, self.client_connection_id, self.relay_track_id
+            );
+          }
           return Err(e);
         }
       };

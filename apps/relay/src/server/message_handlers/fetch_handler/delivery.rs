@@ -37,7 +37,7 @@ use moqtail::model::parameter::location_filter::LocationFilter;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
-use tracing::{error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 /// The part of the groups `first..=last` to ask upstream for, for a request of
 /// `start..=end`. Whatever comes back is forwarded as it arrives, so it must not reach
@@ -762,10 +762,17 @@ pub(crate) async fn serve_fetch_stream(
         _ => stream.finish().await,
       };
       if let Err(e) = result {
-        error!(
-          "handle_fetch_messages | Error closing stream on stop ({:?}): {:?}",
-          stop_reason, e
-        );
+        if e.is_peer_gone() {
+          debug!(
+            "handle_fetch_messages | Fetch stream already ended by the peer on stop ({:?}): {}",
+            stop_reason, e
+          );
+        } else {
+          error!(
+            "handle_fetch_messages | Error closing stream on stop ({:?}): {:?}",
+            stop_reason, e
+          );
+        }
       } else {
         info!(
           "handle_fetch_messages | closed fetch stream on stop ({:?}): {:?}",
@@ -787,10 +794,17 @@ pub(crate) async fn serve_fetch_stream(
       opened = true;
       let mut stream_lock = the_stream.lock().await;
       if let Err(e) = stream_lock.finish().await {
-        error!(
-          "handle_fetch_messages | Error closing empty fetch stream: {:?}",
-          e
-        );
+        if e.is_peer_gone() {
+          debug!(
+            "handle_fetch_messages | Empty fetch stream already ended by the peer: {}",
+            e
+          );
+        } else {
+          error!(
+            "handle_fetch_messages | Error closing empty fetch stream: {:?}",
+            e
+          );
+        }
       }
       let _ = client.release_stream(&stream_id).await;
     }
@@ -800,8 +814,14 @@ pub(crate) async fn serve_fetch_stream(
       opened = true;
       // gracefully finish the stream here
       if let Err(e) = the_stream.lock().await.finish().await {
-        error!("handle_fetch_messages | Error closing stream: {:?}", e);
-        // return Err(TerminationCode::InternalError);
+        if e.is_peer_gone() {
+          debug!(
+            "handle_fetch_messages | Fetch stream already ended by the peer: {}",
+            e
+          );
+        } else {
+          error!("handle_fetch_messages | Error closing stream: {:?}", e);
+        }
       } else {
         info!("finished fetch stream: {:?}", &stream_id);
       }

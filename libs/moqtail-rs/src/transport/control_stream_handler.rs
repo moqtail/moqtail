@@ -275,14 +275,18 @@ impl ControlStreamHandler {
         Ok(())
       }
       Ok(None) => {
-        if is_partial_message {
-          info!("Stream closed cleanly while waiting for partial message");
-        } else {
-          warn!("Stream closed cleanly while waiting for data");
-        }
         // A peer that closes the control stream mid-session commits a protocol
         // violation. On a request stream a clean close is instead the ordinary
         // cancellation, and those callers act on the close rather than this code.
+        // This handler serves both, so the caller decides how loudly to log it.
+        debug!(
+          "Stream closed cleanly while waiting for {}",
+          if is_partial_message {
+            "partial message"
+          } else {
+            "data"
+          }
+        );
         Err(TerminationCode::ProtocolViolation)
       }
       Err(e) => {
@@ -293,7 +297,12 @@ impl ControlStreamHandler {
             // so the caller knows not to try closing the connection
             Err(TerminationCode::NoError)
           }
-          _ => {
+          TransportReadError::Reset(code) => {
+            // Resetting a stream is the peer's choice, not a fault here.
+            debug!("Stream reset by the peer with code {:#x}", code);
+            Err(TerminationCode::InternalError)
+          }
+          TransportReadError::Other(_) => {
             if is_partial_message {
               info!("Error reading from stream: {:?}", e);
             } else {

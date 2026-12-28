@@ -2,11 +2,12 @@
 
 ABR controllers for the MOQtail player. Each picks the video rendition of live streams.
 
-| Entry                      | Exports                                                           |
-| -------------------------- | ----------------------------------------------------------------- |
-| `@moqtail/plugin-abr`      | every controller below, and `abr()`: the default, `mlAbr()` today |
-| `@moqtail/plugin-abr/ml`   | `mlAbr()` and `MlAbrController`, the neural network controller    |
-| `@moqtail/plugin-abr/swma` | `swmaAbr()` and `SwmaAbrController`, a throughput rule            |
+| Entry                            | Exports                                                                    |
+| -------------------------------- | -------------------------------------------------------------------------- |
+| `@moqtail/plugin-abr`            | every controller below, and `abr()`: the default, `mlAbr()` today          |
+| `@moqtail/plugin-abr/ml`         | `mlAbr()` and `MlAbrController`, the neural network controller             |
+| `@moqtail/plugin-abr/swma`       | `swmaAbr()` and `SwmaAbrController`, a throughput rule                     |
+| `@moqtail/plugin-abr/throughput` | `throughputAbr()` and `ThroughputAbrController`, dash.js's throughput rule |
 
 ```ts
 import { abr } from '@moqtail/plugin-abr'
@@ -100,3 +101,9 @@ bumping `FEATURES_VERSION`. `model.ts` is generated.
 
 A throughput rule: it times each group's keyframe and moves when three estimates clear its bands.
 `rule.ts` holds the rule apart from the player. [How `swmaAbr()` decides](https://docs.moqtail.dev/ts/player/abr#how-swmaabr-decides) gives the full rule.
+
+## Throughput controller (`src/throughput`)
+
+dash.js's default ABR for low-latency live: its throughput rule on an EWMA of each group's burst
+throughput, capped by its switch history rule. `rule.ts` holds the rules apart from the player.
+[How `throughputAbr()` decides](https://docs.moqtail.dev/ts/player/abr#how-throughputabr-decides) gives the full rule.

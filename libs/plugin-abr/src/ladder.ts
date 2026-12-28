@@ -14,12 +14,17 @@
  * limitations under the License.
  */
 
-import type { MediaSourceElement, MOQtailPlayer, Rendition } from 'moqtail/player'
+import { parseMsfUrl, type MediaSourceElement, type MOQtailPlayer, type Rendition } from 'moqtail/player'
 
 /** A player's video source and the renditions ABR may choose from, by bitrate. */
 export interface Ladder {
   source: MediaSourceElement
   renditions: Rendition[]
+}
+
+/** A ladder and the rendition playing from it. */
+export interface Playing extends Ladder {
+  playing: Rendition
 }
 
 /** Undefined when there is nothing to choose between, or a bitrate is unknown. */
@@ -40,4 +45,9 @@ export function videoSource(player: MOQtailPlayer): MediaSourceElement | undefin
   const sources = player.mediaSources
   const sized = sources.find((s) => s.getRenditions().some((r) => r.width !== undefined || r.height !== undefined))
   return sized ?? [...sources].sort((a, b) => b.getRenditions().length - a.getRenditions().length)[0]
+}
+
+/** Whether `track` is one of the ladder's renditions, or a track of one. */
+export function inLadder(ladder: Ladder, track: string): boolean {
+  return ladder.renditions.some((r) => (r.ladder ?? [parseMsfUrl(r.src).track]).includes(track))
 }

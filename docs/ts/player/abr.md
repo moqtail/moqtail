@@ -30,10 +30,11 @@ await player.start()
 
 `abr()` is the default controller: the one that performs best, which can change between releases. To keep one controller, import its plugin from its own entry point:
 
-| Plugin      | From                       | Controller                                                        |
-| ----------- | -------------------------- | ----------------------------------------------------------------- |
-| `mlAbr()`   | `@moqtail/plugin-abr/ml`   | A small neural network, described below. `abr()` is this one now. |
-| `swmaAbr()` | `@moqtail/plugin-abr/swma` | SWMA, a throughput rule, described below.                         |
+| Plugin            | From                             | Controller                                                        |
+| ----------------- | -------------------------------- | ----------------------------------------------------------------- |
+| `mlAbr()`         | `@moqtail/plugin-abr/ml`         | A small neural network, described below. `abr()` is this one now. |
+| `swmaAbr()`       | `@moqtail/plugin-abr/swma`       | SWMA, a throughput rule, described below.                         |
+| `throughputAbr()` | `@moqtail/plugin-abr/throughput` | dash.js's throughput rule, described below.                       |
 
 ```ts
 import { mlAbr } from '@moqtail/plugin-abr/ml'
@@ -135,6 +136,29 @@ const player = new MOQtailPlayer({
   ],
 })
 ```
+
+## How `throughputAbr()` decides
+
+`throughputAbr()` runs the rules dash.js uses by default for low-latency live: its throughput rule, capped by its switch history rule. A group stands for a dash.js segment:
+
+```ts
+import { throughputAbr } from '@moqtail/plugin-abr/throughput'
+import { MOQtailPlayer, liveBuffer } from 'moqtail/player'
+
+const player = new MOQtailPlayer({ plugins: [liveBuffer(), throughputAbr()] })
+```
+
+- **Start.** It switches to the lowest rendition when it first attaches, and climbs from there. A later attach, as after a rendition picked by hand is released, keeps the rendition playing.
+- **Measure.** When a video rendition's next group starts, the group before it gives a sample: the bytes of its objects that arrived over more than one read, after the first read, over the time those reads took. Idle time between objects is left out. A group whose objects each arrived in one read can't be timed. When its largest object would take more than 50 ms at the next rendition's bitrate, it moves one rendition up, still capped by the history rule: a link that slow would have spread it over reads. dash.js has no such step; without it, on a link much faster than the stream, the controller would stay on the rendition it starts on.
+- **Estimate.** Two moving averages of the samples, with half-lives of 3 and 8 s of download time. The estimate is the lower of the two, times 0.9.
+- **Switch.** On every sample it goes straight to the highest rendition within the estimate, or to the lowest when none fits, up or down. It has no bands and no wait after a switch.
+- **History.** Of its last eight decisions, it counts the ones that dropped from each rendition. Walking up from the lowest, at the first rendition where drops pass 7.5 % of the decisions that held, it caps the choice: at that rendition, or one below when that rendition dropped.
+
+`throughputAbr()` takes one option:
+
+| Option       | Default | Effect                                                                                                                                 |
+| ------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `onDecision` | none    | Called on every sample and every group too fast to time, with the action, the cause of a switch, the estimate and the bitrate playing. |
 
 ## Follow rendition changes
 
@@ -243,6 +267,7 @@ On `<moqtail-video>`, set `config.plugins` to the same list.
 - [`@moqtail/plugin-abr`](/ts/api/plugin-abr/index/)
 - [`mlAbr`](/ts/api/plugin-abr/ml/variables/mlAbr), [`MlAbrConfig`](/ts/api/plugin-abr/ml/interfaces/MlAbrConfig), [`Decision`](/ts/api/plugin-abr/ml/interfaces/Decision) and [`Observation`](/ts/api/plugin-abr/ml/interfaces/Observation)
 - [`swmaAbr`](/ts/api/plugin-abr/swma/variables/swmaAbr), [`SwmaAbrConfig`](/ts/api/plugin-abr/swma/interfaces/SwmaAbrConfig) and [`SwmaDecision`](/ts/api/plugin-abr/swma/interfaces/SwmaDecision)
+- [`throughputAbr`](/ts/api/plugin-abr/throughput/variables/throughputAbr), [`ThroughputAbrConfig`](/ts/api/plugin-abr/throughput/interfaces/ThroughputAbrConfig) and [`ThroughputDecision`](/ts/api/plugin-abr/throughput/interfaces/ThroughputDecision)
 - [`MediaSourceElement`](/ts/api/player/interfaces/MediaSourceElement) and [`Rendition`](/ts/api/player/interfaces/Rendition)
 - [`PlayerEvents`](/ts/api/player/interfaces/PlayerEvents)
 - [`ssts`](/ts/api/player/variables/ssts) and [`SstsConfig`](/ts/api/player/interfaces/SstsConfig)

@@ -1,5 +1,5 @@
 <p align="center">
-	<img src="https://moqtail.dev/moqtail_medal.svg" alt="MOQtail" width="240" />
+	<img src=".github/moqtail-award-logo.webp" alt="MOQtail" width="240" />
 	<br>
 	<br>
 	<a href="https://datatracker.ietf.org/doc/draft-ietf-moq-transport/22/"><img src="https://img.shields.io/badge/MOQT-draft--22-0f766e" alt="MOQT draft-22" /></a>

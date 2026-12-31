@@ -106,7 +106,7 @@ async fn last_cached_object_id(
   group: u64,
 ) -> Option<u64> {
   let objects = track.cache.get_group(group).await?;
-  let objects = objects.read().await;
+  let objects = objects.read().unwrap();
   objects.iter().map(|object| object.object_id).max()
 }
 

@@ -84,7 +84,7 @@ mod tests {
   }
 
   async fn reach_group(track: &Track, group: u64) {
-    *track.largest_location.write().await = Location::new(group, 0);
+    *track.largest_location.lock().unwrap() = Location::new(group, 0);
     track.has_objects.store(true, Ordering::Relaxed);
   }
 

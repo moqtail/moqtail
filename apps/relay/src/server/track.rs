@@ -58,7 +58,8 @@ use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard, Notify, RwLock};
 use tracing::{error, info};
 
-pub type ActiveSubgroupHeaderMap = Arc<RwLock<HashMap<StreamId, HeaderInfo>>>;
+/// A std lock for the reason given at `Track::largest_location`.
+pub type ActiveSubgroupHeaderMap = Arc<std::sync::RwLock<HashMap<StreamId, HeaderInfo>>>;
 
 /// What removing one of a track's publishers left behind.
 ///
@@ -203,7 +204,10 @@ pub struct Track {
   /// found once no publisher is left; `NO_PUBLISHER` until one has.
   last_publisher: Arc<AtomicUsize>,
   pub(crate) cache: TrackCache,
-  pub largest_location: Arc<RwLock<Location>>,
+  /// A std lock because every Object takes it. An async lock is granted to a task that
+  /// still has to be scheduled, and on a busy relay the Objects behind it wait that long
+  /// too: with enough subscribers they arrive faster than they get through.
+  pub largest_location: Arc<std::sync::Mutex<Location>>,
   /// Object ids already ingested, to drop duplicates from multiple publishers.
   seen_objects: Arc<SeenObjects>,
   /// Set once at least one Object (subgroup or datagram) has been seen for this
@@ -293,7 +297,7 @@ impl Track {
       ended_at: Arc::new(std::sync::Mutex::new(None)),
       last_publisher: Arc::new(AtomicUsize::new(NO_PUBLISHER)),
       cache: TrackCache::new(relay_track_id, config.cache_size.into(), config),
-      largest_location: Arc::new(RwLock::new(Location::new(0, 0))),
+      largest_location: Arc::new(std::sync::Mutex::new(Location::new(0, 0))),
       seen_objects: Arc::new(SeenObjects::new(config.dedup_retained_groups)),
       has_objects: Arc::new(AtomicBool::new(false)),
       object_logger: ObjectLogger::new(config.log_folder.clone()),
@@ -303,7 +307,7 @@ impl Track {
       pending_subscribers: Arc::new(RwLock::new(Vec::new())),
       track_properties: Arc::new(RwLock::new(Vec::new())),
       default_publisher_priority: Arc::new(AtomicU8::new(DEFAULT_PUBLISHER_PRIORITY)),
-      active_subgroup_headers: Arc::new(RwLock::new(HashMap::new())),
+      active_subgroup_headers: Arc::default(),
       publisher_stream_progress: Arc::new(PublisherStreamProgress::default()),
       datagram_arrivals: Arc::new(DatagramArrivals::default()),
       upstream_requests: Arc::new(Mutex::new(UpstreamRequests::default())),
@@ -414,7 +418,7 @@ impl Track {
         UpstreamRequestCancellation::Cancelled,
       )
       .await;
-    self.active_subgroup_headers.write().await.clear();
+    self.active_subgroup_headers.write().unwrap().clear();
     self
       .pending_upstream_subscribe_count
       .store(0, Ordering::SeqCst);
@@ -553,7 +557,7 @@ impl Track {
   /// a real Object).
   pub async fn largest_object(&self) -> Option<Location> {
     if self.has_objects.load(Ordering::Relaxed) {
-      Some(self.largest_location.read().await.clone())
+      Some(self.largest_location.lock().unwrap().clone())
     } else {
       None
     }
@@ -1081,6 +1085,9 @@ mod tests {
     use crate::server::subscription::subscription_manager::QueuedEvent;
     use bytes::Bytes;
     use moqtail::model::data::constant::ObjectForwardingPreference;
+    use moqtail::model::data::subgroup_header::SubgroupHeader;
+    use std::future::Future;
+    use std::task::{Context, Waker};
     use tokio::sync::mpsc::UnboundedReceiver;
 
     fn subgroup_object(group: u64, id: u64) -> Object {
@@ -1118,6 +1125,7 @@ mod tests {
 
     /// Holds the Largest Location still while `arrive` delivers (2,5), and fails if
     /// subscribers get it before the Largest Location can move to it.
+    #[allow(clippy::await_holding_lock)] // the arrival blocks on another thread
     async fn arrival_moves_largest_before_fan_out<F>(arrive: F)
     where
       F: FnOnce(Arc<Track>) -> tokio::task::JoinHandle<()>,
@@ -1134,7 +1142,7 @@ mod tests {
       let (mut existing, _): (UnboundedReceiver<QueuedEvent>, _) =
         track.subscription_manager.add_test_sender((1, 0));
 
-      let held = track.largest_location.read().await;
+      let held = track.largest_location.lock().unwrap();
       let arrival = arrive(track.clone());
       let early = tokio::time::timeout(Duration::from_millis(200), existing.recv()).await;
       if let Ok(Some(event)) = &early {
@@ -1156,7 +1164,7 @@ mod tests {
       assert_eq!(track.largest_object().await, Some(Location::new(2, 5)));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_subgroup_object_is_largest_before_subscribers_get_it() {
       arrival_moves_largest_before_fan_out(|track| {
         tokio::spawn(async move {
@@ -1173,7 +1181,52 @@ mod tests {
       .await;
     }
 
+    /// An Object that yields here goes to the back of the run queue, behind every
+    /// subscriber the previous Object woke, and holds up the Objects after it.
     #[tokio::test]
+    async fn an_object_does_not_yield_for_a_contended_track_lock() {
+      let track = Arc::new(super::cleanup::track(TrackOrigin::Subscribe));
+      let stream_id = StreamId::new_subgroup(1, 2, Some(0));
+      track
+        .new_subgroup_object(&stream_id, &subgroup_object(2, 0), None)
+        .await
+        .unwrap();
+      let group = track.cache.get_group(2).await.unwrap();
+
+      let header = HeaderInfo::Subgroup {
+        header: SubgroupHeader::new_with_explicit_id(1, 2, 0, None, false, false, true),
+      };
+
+      // One lock at a time: held together, the Object would only ever wait for the first.
+      for (id, contended) in (1..).zip(["group", "headers", "largest"]) {
+        let (locked, wait_locked) = std::sync::mpsc::channel();
+        let holder = {
+          let (track, group) = (track.clone(), group.clone());
+          std::thread::spawn(move || {
+            let _group = (contended == "group").then(|| group.write().unwrap());
+            let _headers =
+              (contended == "headers").then(|| track.active_subgroup_headers.write().unwrap());
+            let _largest = (contended == "largest").then(|| track.largest_location.lock().unwrap());
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+          })
+        };
+        wait_locked.recv().unwrap();
+
+        let object = subgroup_object(2, id);
+        let arrival = track.new_subgroup_object(&stream_id, &object, Some(&header));
+        let polled = std::pin::pin!(arrival).poll(&mut Context::from_waker(Waker::noop()));
+
+        assert!(
+          polled.is_ready(),
+          "the Object gave up its turn: {contended}"
+        );
+        holder.join().unwrap();
+        assert_eq!(track.largest_object().await, Some(Location::new(2, id)));
+      }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_datagram_is_largest_before_subscribers_get_it() {
       arrival_moves_largest_before_fan_out(|track| {
         tokio::spawn(async move { track.new_datagram(&datagram(2, 5)).await.unwrap() })

@@ -53,11 +53,9 @@ pub async fn handle(
       if let Some(track_arc) = local_track {
         info!("track found: {:?}", full_track_name);
         let track = &track_arc;
-        let largest_location = track.largest_location.read().await;
+        let largest_location = track.largest_location.lock().unwrap().clone();
 
-        let params = vec![MessageParameter::new_largest_object(
-          largest_location.clone(),
-        )];
+        let params = vec![MessageParameter::new_largest_object(largest_location)];
         let track_properties = if include_properties(&status_req.subscribe_parameters) {
           track.track_properties().await
         } else {

@@ -46,6 +46,7 @@ use moqtail::model::property::track_property::TrackProperty;
 use moqtail::transport::connection::{TransportConnection, TransportSendStream};
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, SendDataStream};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -57,6 +58,8 @@ pub struct PublishConfig {
   pub track_name: String,
   pub delivery_mode: DeliveryMode,
   pub group_count: u64,
+  /// Where the track begins; no group before it ever existed.
+  pub first_group: u64,
   pub pre_published_groups: u64,
   pub interval: u64,
   pub objects_per_group: u64,
@@ -145,6 +148,7 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
   let data_config = DataConfig {
     delivery_mode: config.delivery_mode,
     group_count: config.group_count,
+    first_group: 0,
     pre_published_groups: config.pre_published_groups.min(config.group_count),
     interval: config.interval,
     objects_per_group: config.objects_per_group,
@@ -296,6 +300,7 @@ pub async fn run(moq: MoqConnection, config: PublishConfig) -> Result<()> {
   let data_config = DataConfig {
     delivery_mode: config.delivery_mode,
     group_count: config.group_count,
+    first_group: config.first_group,
     pre_published_groups: config.pre_published_groups.min(config.group_count),
     interval: config.interval,
     objects_per_group: config.objects_per_group,
@@ -369,8 +374,10 @@ async fn publish_namespace(
 struct DataConfig {
   delivery_mode: DeliveryMode,
   group_count: u64,
-  /// The first groups, published before the session started: live delivery starts
-  /// after them, and a FETCH can have them at once.
+  /// Where the track begins; no group before it ever existed.
+  first_group: u64,
+  /// How many groups from there were published before the session started: live
+  /// delivery starts after them, and a FETCH can have them at once.
   pre_published_groups: u64,
   interval: u64,
   objects_per_group: u64,
@@ -382,6 +389,11 @@ struct DataConfig {
 }
 
 impl DataConfig {
+  /// The groups delivered live.
+  fn live_groups(&self) -> Range<u64> {
+    self.first_group + self.pre_published_groups..self.group_count
+  }
+
   /// The status that closes group `g` once its last Object is out, if any: End of
   /// Track after the last group, which ends the group as well, or End of Group.
   fn closing_status(&self, g: u64) -> Option<ObjectStatus> {
@@ -408,7 +420,7 @@ impl DataConfig {
       return None;
     }
     Some(Location::new(
-      (self.pre_published_groups - 1) * self.group_id_step,
+      (self.live_groups().start - 1) * self.group_id_step,
       (self.objects_per_group - 1) * self.object_id_step,
     ))
   }
@@ -488,12 +500,12 @@ impl DataConfig {
   }
 }
 
-/// The groups, by index, whose IDs fall between `start` and `end`. Only those: a perf
-/// publisher's group count is unbounded.
-fn fetch_groups(config: &DataConfig, start: &Location, end: &Location) -> std::ops::Range<u64> {
+/// The groups, by index, that exist and whose IDs fall between `start` and `end`. Only
+/// those: a perf publisher's group count is unbounded, and its first group is far from 0.
+fn fetch_groups(config: &DataConfig, start: &Location, end: &Location) -> Range<u64> {
   let step = config.group_id_step.max(1);
   let last = (end.group / step).saturating_add(1).min(config.group_count);
-  start.group.div_ceil(step)..last
+  start.group.div_ceil(step).max(config.first_group)..last
 }
 
 /// Spaces Objects an interval apart from when the first was due, so the time spent
@@ -697,15 +709,18 @@ async fn send_fetch_objects(
 
   // Groups go out in the order the FETCH asked for; the Objects within each group
   // ascend either way.
-  let mut groups: Vec<u64> = fetch_groups(config, start, end).collect();
-  if fetch.group_order() == GroupOrder::Descending {
-    groups.reverse();
-  }
+  let groups = fetch_groups(config, start, end);
+  let descending = fetch.group_order() == GroupOrder::Descending;
 
   let mut sent = 0u64;
   // A span's marker goes out in place of its first Object, and the rest are skipped.
   let mut marked = vec![false; config.content.fetch_markers.len()];
-  for g in groups {
+  for n in 0..groups.end.saturating_sub(groups.start) {
+    let g = if descending {
+      groups.end - 1 - n
+    } else {
+      groups.start + n
+    };
     let group_id = g * config.group_id_step;
     if group_id < start.group || group_id > end.group {
       continue;
@@ -891,7 +906,8 @@ fn stream_count(config: &DataConfig) -> u64 {
   match config.delivery_mode {
     // Only the groups delivered live open streams.
     DeliveryMode::Subgroup => {
-      (config.group_count - config.pre_published_groups) * config.subgroups_used()
+      let groups = config.live_groups();
+      (groups.end - groups.start) * config.subgroups_used()
     }
     DeliveryMode::Datagram => 0,
   }
@@ -925,7 +941,7 @@ async fn send_datagrams(
     config.payload_size
   );
 
-  for g in config.pre_published_groups..config.group_count {
+  for g in config.live_groups() {
     let group_id = g * config.group_id_step;
     for i in 0..config.objects_per_group {
       let object_id = i * config.object_id_step;
@@ -1044,7 +1060,7 @@ async fn send_via_streams(
   // contains the end of the group.
   let last_subgroup = config.subgroup_of(config.objects_per_group.saturating_sub(1));
 
-  for g in config.pre_published_groups..config.group_count {
+  for g in config.live_groups() {
     let group_id = g * config.group_id_step;
     // Each subgroup's stream opens with its first Object.
     let mut streams: Vec<Option<SubgroupStream>> =
@@ -1215,6 +1231,7 @@ mod tests {
     DataConfig {
       delivery_mode: DeliveryMode::Subgroup,
       group_count: 10,
+      first_group: 0,
       pre_published_groups,
       interval: 0,
       objects_per_group: 4,
@@ -1273,6 +1290,21 @@ mod tests {
     assert_eq!(fetch_groups(&config(0), &loc(0, 0), &loc(6, 0)), 0..3);
     // A range past the last group stops at it.
     assert_eq!(fetch_groups(&config(0), &loc(25, 0), &loc(100, 0)), 9..10);
+  }
+
+  #[test]
+  fn a_track_that_begins_late_has_no_groups_before_its_first() {
+    let mut c = config(0);
+    c.group_id_step = 1;
+    c.group_count = u64::MAX;
+    c.first_group = 1_800_000_000_000_000;
+    assert_eq!(c.last_pre_published(), None);
+    assert_eq!(c.live_groups().start, c.first_group);
+
+    let latest = loc(c.first_group + 2, 0);
+    let fetched = fetch_groups(&c, &loc(0, 0), &latest);
+    assert_eq!(fetched, c.first_group..c.first_group + 3);
+    assert!(fetch_groups(&c, &loc(0, 0), &loc(5, 0)).is_empty());
   }
 
   #[test]

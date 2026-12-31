@@ -219,7 +219,8 @@ async fn publish(args: PerfArgs, track: u64, payload: Arc<AtomicUsize>, shared: 
     group_count: u64::MAX,
     // Past every group of an earlier run on this track: a relay that still holds
     // that run's Objects delivers only what comes after them.
-    pre_published_groups: now_micros(),
+    first_group: now_micros(),
+    pre_published_groups: 0,
     interval: args.interval,
     objects_per_group: args.objects_per_group,
     object_id_step: 1,

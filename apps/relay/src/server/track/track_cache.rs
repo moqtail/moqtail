@@ -77,7 +77,7 @@ impl Drop for FillClaim {
     self
       .fills
       .lock()
-      .unwrap()
+      .unwrap_or_else(|e| e.into_inner())
       .retain(|(_, _, busy)| !Arc::ptr_eq(busy, &self.busy));
   }
 }
@@ -384,7 +384,7 @@ impl TrackCache {
   /// them is already in flight, that one is returned instead: its lock comes free once
   /// it is done, and the cache is worth checking again before asking upstream.
   pub fn claim_fill(&self, first: u64, last: u64) -> Result<FillClaim, Arc<AsyncMutex<()>>> {
-    let mut fills = self.fills.lock().unwrap();
+    let mut fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, _, busy)) = fills.iter().find(|(lo, hi, _)| *lo <= last && first <= *hi) {
       return Err(busy.clone());
     }
@@ -488,6 +488,27 @@ mod tests {
   }
 
   const SUBGROUPS: u64 = 8;
+
+  /// The claim is given up in a Drop, where a second panic would abort the relay.
+  #[test]
+  fn a_panic_under_the_fill_lock_does_not_stop_fills() {
+    let config = AppConfig::default();
+    let cache = TrackCache::new(1, 10_000, &config);
+    let fills = cache.fills.clone();
+    let panicked = std::thread::spawn(move || {
+      let _fills = fills.lock().unwrap();
+      panic!("poisons the lock");
+    });
+    assert!(panicked.join().is_err());
+
+    let claim = cache.claim_fill(1, 2);
+    assert!(claim.is_ok());
+    drop(claim);
+    assert!(
+      cache.claim_fill(1, 2).is_ok(),
+      "the first claim was given up"
+    );
+  }
 
   #[tokio::test]
   async fn interleaved_subgroups_are_stored_in_object_order() {

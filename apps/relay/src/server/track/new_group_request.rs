@@ -42,7 +42,10 @@ impl Track {
     if value != 0 && largest_group.is_some_and(|group| value <= group) {
       return false;
     }
-    let mut sent = self.sent_new_group_request.lock().unwrap();
+    let mut sent = self
+      .sent_new_group_request
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
     if let Some(prev) = *sent
       && prev.largest_group == largest_group
       && prev.value >= value

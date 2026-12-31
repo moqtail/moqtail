@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::server::cluster;
-use crate::server::message_handlers::parameters;
+use crate::server::message_handlers::{authorization, parameters};
 use crate::server::requests::DownstreamRequest;
 use crate::server::session::client::MOQTClient;
 use crate::server::session::session_context::SessionContext;
@@ -36,6 +36,7 @@ use moqtail::model::parameter::message_parameter::{
 };
 use moqtail::model::property::track_property::has_unsupported_mandatory;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
+use relay_hooks::plugin::{Action, Request};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::RwLock;
@@ -64,26 +65,6 @@ pub async fn handle(
           0,
           reason_phrase,
         ));
-        return stream_handler
-          .send(&ControlMessage::RequestError(publish_error))
-          .await;
-      }
-
-      // Validate track namespace authorization
-      // TODO: Implement actual authorization logic
-      let is_authorized = validate_publish_authorization(&m.track_namespace, &client).await;
-
-      if !is_authorized {
-        let reason_phrase =
-          ReasonPhrase::try_new("Not authorized to publish this track".to_string())
-            .map_err(|_| TerminationCode::InternalError)?;
-
-        let publish_error = Box::new(RequestError::new(
-          RequestErrorCode::Unauthorized,
-          0, //TODO: Maybe decide on another retry interval?
-          reason_phrase,
-        ));
-
         return stream_handler
           .send(&ControlMessage::RequestError(publish_error))
           .await;
@@ -612,8 +593,9 @@ async fn update_publishers(
 /// rather than forwards.
 ///
 /// The caller decides whether this subscriber should be served, and owns any push limit.
-/// The SUBSCRIBE_TRACKS track filters have the last word: a track whose Track Properties
-/// pass none of them is not pushed, and `false` says so.
+/// The plugin and the SUBSCRIBE_TRACKS track filters have the last word: a track the
+/// plugin refuses, or whose Track Properties pass no filter, is not pushed, and `false`
+/// says so.
 pub(crate) async fn push_track_to_subscriber(
   context: &Arc<SessionContext>,
   subscriber: Arc<MOQTClient>,
@@ -621,6 +603,17 @@ pub(crate) async fn push_track_to_subscriber(
   publish: &Publish,
   subscribe_tracks_params: &[MessageParameter],
 ) -> bool {
+  // The SUBSCRIBE_TRACKS was allowed for its prefix, not for every track under it.
+  let request = Request {
+    action: Action::Subscribe,
+    namespace: &publish.track_namespace,
+    name: Some(&publish.track_name),
+    parameters: subscribe_tracks_params,
+  };
+  if authorization::rejection(&subscriber, &request).is_some() {
+    return false;
+  }
+
   let Some(range_filters) = crate::server::subscription::filter_constructor::filters_for_track(
     subscribe_tracks_params,
     &publish.track_properties,
@@ -1064,22 +1057,6 @@ async fn register_ssts_assignment_from_publish_ok(
       state.forward = true;
     }
   }
-}
-
-/// Validates if the client is authorized to publish to the given track namespace
-async fn validate_publish_authorization(
-  _track_namespace: &moqtail::model::common::tuple::Tuple,
-  _client: &Arc<MOQTClient>,
-) -> bool {
-  // TODO: Implement actual authorization logic
-  // This could check:
-  // - Client authentication credentials
-  // - Track namespace permissions
-  // - Rate limiting
-  // - Subscription quotas
-
-  // For now, allow all publishes (this should be replaced with actual auth logic)
-  true
 }
 
 /// Resolves the track this PUBLISH_DONE ends, then waits for the data streams it

@@ -207,6 +207,8 @@ pub struct Track {
   /// A std lock because every Object takes it. An async lock is granted to a task that
   /// still has to be scheduled, and on a busy relay the Objects behind it wait that long
   /// too: with enough subscribers they arrive faster than they get through.
+  /// Unlike an async lock it is poisoned by a panic, which must not end the track, so
+  /// every use takes the value anyway.
   pub largest_location: Arc<std::sync::Mutex<Location>>,
   /// Object ids already ingested, to drop duplicates from multiple publishers.
   seen_objects: Arc<SeenObjects>,
@@ -418,7 +420,11 @@ impl Track {
         UpstreamRequestCancellation::Cancelled,
       )
       .await;
-    self.active_subgroup_headers.write().unwrap().clear();
+    self
+      .active_subgroup_headers
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .clear();
     self
       .pending_upstream_subscribe_count
       .store(0, Ordering::SeqCst);
@@ -557,7 +563,13 @@ impl Track {
   /// a real Object).
   pub async fn largest_object(&self) -> Option<Location> {
     if self.has_objects.load(Ordering::Relaxed) {
-      Some(self.largest_location.lock().unwrap().clone())
+      Some(
+        self
+          .largest_location
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .clone(),
+      )
     } else {
       None
     }
@@ -1179,6 +1191,44 @@ mod tests {
         })
       })
       .await;
+    }
+
+    /// Without this, one panic would fail every later Object of the track.
+    #[tokio::test]
+    async fn a_panic_under_a_track_lock_does_not_end_the_track() {
+      let track = Arc::new(super::cleanup::track(TrackOrigin::Subscribe));
+      let stream_id = StreamId::new_subgroup(1, 2, Some(0));
+      track
+        .new_subgroup_object(&stream_id, &subgroup_object(2, 0), None)
+        .await
+        .unwrap();
+      let group = track.cache.get_group(2).await.unwrap();
+      let (mut subscriber, _) = track.subscription_manager.add_test_sender((1, 0));
+
+      let panicked = {
+        let (track, group) = (track.clone(), group.clone());
+        std::thread::spawn(move || {
+          let _group = group.write().unwrap();
+          let _headers = track.active_subgroup_headers.write().unwrap();
+          let _largest = track.largest_location.lock().unwrap();
+          panic!("poisons the locks");
+        })
+      };
+      assert!(panicked.join().is_err());
+      assert!(group.is_poisoned());
+
+      let header = HeaderInfo::Subgroup {
+        header: SubgroupHeader::new_with_explicit_id(1, 2, 0, None, false, false, true),
+      };
+      track
+        .new_subgroup_object(&stream_id, &subgroup_object(2, 1), Some(&header))
+        .await
+        .unwrap();
+
+      let (_, event) = subscriber.recv().await.unwrap();
+      assert_eq!(location_of(&event), Location::new(2, 1));
+      assert_eq!(track.largest_object().await, Some(Location::new(2, 1)));
+      track.stream_closed(&stream_id).await.unwrap();
     }
 
     /// An Object that yields here goes to the back of the run queue, behind every

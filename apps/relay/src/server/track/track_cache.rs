@@ -203,7 +203,7 @@ impl TrackCache {
         let log_folder = log_folder_for_listener.clone();
 
         tokio::spawn(async move {
-          let object_count = value.read().unwrap().len();
+          let object_count = value.read().unwrap_or_else(|e| e.into_inner()).len();
           Self::log_cache_eviction(log_folder, relay_track_id, group_id, object_count, cause).await;
         });
       });
@@ -310,7 +310,7 @@ impl TrackCache {
 
     // Subgroups of a group arrive on separate streams and interleave, but a FETCH
     // serializes Object IDs as ascending deltas, so the group is kept sorted.
-    let mut objects = group_objects.write().unwrap();
+    let mut objects = group_objects.write().unwrap_or_else(|e| e.into_inner());
     match objects.binary_search_by_key(&object.object_id, |o| o.object_id) {
       Ok(_) => return,
       Err(pos) => objects.insert(pos, object),
@@ -326,7 +326,11 @@ impl TrackCache {
   /// Records that no Object exists from `from` to `to`, both inclusive.
   pub fn mark_absent(&self, from: Location, to: Location) {
     if from <= to {
-      self.absent.write().unwrap().insert(from, to);
+      self
+        .absent
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(from, to);
     }
   }
 
@@ -342,7 +346,7 @@ impl TrackCache {
     let group_objects = self.get_group(group).await;
     let guard = group_objects
       .as_ref()
-      .map(|objects| objects.read().unwrap());
+      .map(|objects| objects.read().unwrap_or_else(|e| e.into_inner()));
     // Checked in place and copied only once complete: a FETCH scanning for a gap
     // asks this of every group it passes, and most of those turn out incomplete.
     let wanted: &[FetchObjectPayload] = match &guard {
@@ -354,7 +358,7 @@ impl TrackCache {
       None => &[],
     };
 
-    let absent = self.absent.read().unwrap();
+    let absent = self.absent.read().unwrap_or_else(|e| e.into_inner());
     let mut held = wanted.iter().map(|o| o.object_id).peekable();
     let mut cursor = lo;
     while cursor <= hi {
@@ -412,7 +416,7 @@ impl TrackCache {
       total += group
         .1
         .read()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|o| o.payload.len() as u64)
         .sum::<u64>();

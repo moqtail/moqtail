@@ -102,6 +102,10 @@ peer_no_cert_validation: false
 # Hop ID then needs a client certificate from one of them. Unset, any client that
 # declares a Hop ID becomes a peer. Read at startup.
 # peer_ca_file: /etc/moqtail/mesh-ca.pem
+# Accept a mesh that any client can join, for example during development. Without
+# this or `peer_ca_file`, a relay with a `hop_id` warns at startup, and a later
+# release will refuse to start. Refused together with `peer_ca_file`.
+allow_insecure_mesh: false
 # Certificate chain and key this relay presents to the peers it dials. Set both or
 # neither. Read on every dial.
 # peer_cert_file: /etc/moqtail/mesh-cert.pem

@@ -52,7 +52,7 @@ With the check off, anyone who can answer at a peer's address is taken for that 
 
 ## 4. Check who may join
 
-Step 3 covers the relay you dial. For the other direction, give the relays a mesh CA: a small certificate authority of your own. Without one, any client that declares a Hop ID becomes a peer. It then sees every namespace and can draw requests to itself, and the relay logs a warning at startup.
+Step 3 covers the relay you dial. For the other direction, give the relays a mesh CA: a small certificate authority of your own. Without one, any client that declares a Hop ID becomes a peer. It then sees every namespace and can draw requests to itself.
 
 [Make the mesh CA and a certificate for each relay that dials](/relay/certificates#make-a-mesh-ca). On a relay that dials others, set the certificate it presents:
 
@@ -74,6 +74,16 @@ To turn this on in a running mesh, restart the relays in this order, so that no 
 1. Upgrade every relay to a version that has these keys.
 2. Set `peer_cert_file` and `peer_key_file` on the relays that dial.
 3. Set `peer_ca_file` on every relay with a `hop_id`.
+
+If only trusted clients can reach the relays, for example during development, you can leave the mesh open:
+
+```yaml
+allow_insecure_mesh: true
+```
+
+::: warning
+A relay with a `hop_id` and neither `peer_ca_file` nor `allow_insecure_mesh: true` logs a warning at startup. A later release will refuse to start.
+:::
 
 ## 5. Set relay costs
 

@@ -273,6 +273,8 @@ pub struct AppConfig {
   /// connection that declares a Hop ID needs a client certificate from one of them.
   /// Unset, any client that declares a Hop ID becomes a peer.
   pub peer_ca_file: Option<String>,
+  /// Accept that, without `peer_ca_file`, any client can join the mesh as a peer.
+  pub allow_insecure_mesh: bool,
   /// PEM certificate chain this relay presents to the `peers` it dials, and its key.
   pub peer_cert_file: Option<String>,
   pub peer_key_file: Option<String>,
@@ -323,7 +325,24 @@ impl AppConfig {
     if self.peer_cert_file.is_some() != self.peer_key_file.is_some() {
       anyhow::bail!("`peer_cert_file` and `peer_key_file` need each other");
     }
+    if self.allow_insecure_mesh && self.peer_ca_file.is_some() {
+      anyhow::bail!("`allow_insecure_mesh` and `peer_ca_file` contradict each other: set one");
+    }
     Ok(())
+  }
+
+  /// What to warn about at startup when nothing checks who joins the mesh.
+  pub(crate) fn insecure_mesh_warning(&self) -> Option<&'static str> {
+    if self.hop_id.is_none() || self.peer_ca_file.is_some() {
+      return None;
+    }
+    Some(if self.allow_insecure_mesh {
+      "`allow_insecure_mesh` is set: any client that declares a Hop ID joins the mesh as a peer"
+    } else {
+      "`peer_ca_file` is not set: any client that declares a Hop ID joins the mesh as a peer. \
+       A later release will refuse to start like this: set `peer_ca_file`, or \
+       `allow_insecure_mesh: true` to keep the mesh open"
+    })
   }
 
   fn finalize(mut self) -> Self {
@@ -628,6 +647,30 @@ mod tests {
       ..Default::default()
     };
     assert!(config.check_cluster().is_err());
+  }
+
+  #[test]
+  fn a_mesh_that_checks_nobody_warns_until_it_is_allowed() {
+    let warning = |hop_id, ca: Option<&str>, allow_insecure_mesh| {
+      let config = AppConfig {
+        hop_id,
+        peer_ca_file: ca.map(String::from),
+        allow_insecure_mesh,
+        ..Default::default()
+      };
+      config
+        .check_cluster()
+        .map(|()| config.insecure_mesh_warning())
+    };
+    let ca = Some("mesh-ca.pem");
+
+    assert_eq!(warning(None, None, false).unwrap(), None, "no mesh");
+    assert_eq!(warning(Some(1), ca, false).unwrap(), None, "checked");
+    let unset = warning(Some(1), None, false).unwrap().unwrap();
+    assert!(unset.contains("will refuse to start"));
+    let allowed = warning(Some(1), None, true).unwrap().unwrap();
+    assert!(!allowed.contains("will refuse to start"));
+    assert!(warning(Some(1), ca, true).is_err(), "contradictory");
   }
 
   #[test]

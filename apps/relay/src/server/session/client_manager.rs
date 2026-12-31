@@ -21,9 +21,9 @@ use tracing::{info, trace};
 #[derive(Clone)]
 pub(crate) struct ClientManager {
   pub clients: Arc<RwLock<BTreeMap<usize, Arc<MOQTClient>>>>,
-  /// The `clients` that have published a Track or announced a namespace. Every request
-  /// looks its publishers up here, so the cost does not grow with the subscribers.
-  /// Lock order: `clients` first.
+  /// Only the clients that published a Track or announced a namespace, so that finding a
+  /// publisher does not mean checking every subscriber. When both locks are needed, take
+  /// `clients` first to avoid a deadlock.
   publishers: Arc<RwLock<BTreeMap<usize, Arc<MOQTClient>>>>,
   /// Bumped when a publisher registers, waking SUBSCRIBEs waiting for one.
   registrations: Arc<watch::Sender<u64>>,

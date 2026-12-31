@@ -18,12 +18,34 @@ use crate::server::session::client::MOQTClient;
 use moqtail::model::common::reason_phrase::ReasonPhrase;
 use moqtail::model::control::{control_message::ControlMessage, request_error::RequestError};
 use moqtail::model::error::RequestErrorCode;
+use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use relay_hooks::plugin::{Action, Peer, Request, plugin};
 use tracing::info;
 
+/// Answers `msg` with an error when it is a request the plugin refuses, and says whether
+/// it did. A peer that closed the stream before the answer ends this request, not its
+/// session.
+pub(crate) async fn refuse(
+  client: &MOQTClient,
+  stream_handler: &mut ControlStreamHandler,
+  msg: &ControlMessage,
+) -> bool {
+  let Some(err) = message_rejection(client, msg) else {
+    return false;
+  };
+
+  if let Err(e) = stream_handler
+    .send(&ControlMessage::RequestError(Box::new(err)))
+    .await
+  {
+    info!("Peer left before its request was refused: {e:?}");
+  }
+  true
+}
+
 /// The error to answer a request message with, or `None` to let it through. A message
 /// that opens no request is always let through.
-pub(crate) fn message_rejection(client: &MOQTClient, msg: &ControlMessage) -> Option<RequestError> {
+fn message_rejection(client: &MOQTClient, msg: &ControlMessage) -> Option<RequestError> {
   let (action, namespace, name, parameters) = match msg {
     ControlMessage::Publish(m) => (
       Action::Publish,
@@ -84,13 +106,14 @@ pub(crate) fn message_rejection(client: &MOQTClient, msg: &ControlMessage) -> Op
 /// The UNAUTHORIZED error the plugin refuses `request` with, or `None` when it is
 /// allowed or no plugin is installed.
 pub(crate) fn rejection(client: &MOQTClient, request: &Request) -> Option<RequestError> {
+  let plugin = plugin()?;
   let peer = Peer {
     conn_id: client.connection_id as u64,
     remote: client.connection.remote_address(),
     cluster_peer: client.peer_hop_id.is_some(),
     setup: &client.client_setup,
   };
-  let reason = plugin()?.authorize(&peer, request).err()?;
+  let reason = plugin.authorize(&peer, request).err()?;
   info!(
     "Plugin refused {:?} of {:?} from connection {}: {reason}",
     request.action, request.namespace, client.connection_id
@@ -120,16 +143,25 @@ mod tests {
     subscribe_namespace::SubscribeNamespace, subscribe_tracks::SubscribeTracks,
     track_status::TrackStatus,
   };
+  use moqtail::model::data::{datagram::Datagram, full_track_name::FullTrackName, object::Object};
   use moqtail::model::parameter::authorization_token::AuthorizationToken;
   use moqtail::model::parameter::message_parameter::MessageParameter;
   use moqtail::transport::connection::TransportConnection;
-  use moqtail::transport::control_stream_handler::ControlStreamHandler;
   use relay_hooks::plugin::{Plugin, install_plugin};
   use std::net::SocketAddr;
-  use std::sync::Arc;
+  use std::sync::{Arc, Mutex};
   use std::time::Duration;
   use tokio::time::timeout;
   use wtransport::{Identity, quinn, tls};
+
+  #[derive(Debug, PartialEq)]
+  enum Event {
+    Created(u64, FullTrackName),
+    Object(u64, Bytes),
+    Removed(u64),
+  }
+
+  static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
   /// Refuses the `no-entry` namespace, and the track `secret-cam` without the token
   /// `key`. The plugin is shared by every test of this binary, so it allows the rest.
@@ -148,6 +180,45 @@ mod tests {
       }
       Ok(())
     }
+
+    fn track_created(&self, track_id: u64, name: &FullTrackName) {
+      let event = Event::Created(track_id, name.clone());
+      EVENTS.lock().unwrap().push(event);
+    }
+
+    fn track_removed(&self, track_id: u64) {
+      EVENTS.lock().unwrap().push(Event::Removed(track_id));
+    }
+
+    fn object_received(&self, track_id: u64, object: &Object) {
+      if let Some(payload) = &object.payload {
+        let event = Event::Object(track_id, payload.clone());
+        EVENTS.lock().unwrap().push(event);
+      }
+    }
+  }
+
+  /// The id the plugin was told for a track of the `room` namespace.
+  fn track_id(track: &str) -> u64 {
+    let events = EVENTS.lock().unwrap();
+    events
+      .iter()
+      .find_map(|e| match e {
+        Event::Created(id, n) if n.namespace == path("room") && n.name == name(track) => Some(*id),
+        _ => None,
+      })
+      .expect("the plugin was told of the track")
+  }
+
+  async fn wait_for(event: Event) {
+    let seen = async {
+      while !EVENTS.lock().unwrap().contains(&event) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    };
+    timeout(Duration::from_secs(5), seen)
+      .await
+      .unwrap_or_else(|_| panic!("the plugin was not told {event:?}"));
   }
 
   fn path(path: &str) -> Tuple {
@@ -201,6 +272,10 @@ mod tests {
       cluster: Arc::default(),
       redirect_uri: Arc::default(),
     };
+    // Other tests share the plugin, and number their tracks from 0.
+    for _ in 0..1000 {
+      server.track_manager.generate_relay_track_id();
+    }
     let endpoint = endpoints.remove(0);
     let addr = endpoint.local_addr().unwrap();
     tokio::spawn(async move {
@@ -338,6 +413,16 @@ mod tests {
       assert_refused(&client.request(msg).await.1);
     }
 
+    // A peer that stops listening before the answer loses the request, not its session:
+    // the requests below still get theirs.
+    for id in (100..120).step_by(2) {
+      let (send, mut recv) = client.connection.open_bi().await.unwrap();
+      recv.stop_by_ref(0);
+      let mut stream = ControlStreamHandler::new(send, recv);
+      stream.send(&subscribe(id)).await.unwrap();
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
     // Behind a request that was let through, on the same stream.
     let status = TrackStatus::new(14, path("room"), name("unknown"), vec![]);
     let (mut stream, _) = client
@@ -359,7 +444,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn a_refused_track_is_not_pushed_to_a_prefix_subscriber() {
+  async fn a_plugin_follows_tracks_and_keeps_a_refused_one_from_being_pushed() {
     let addr = start_relay("refused-push").await;
     let (publisher, subscriber) = (Client::connect(addr).await, Client::connect(addr).await);
     let key = AuthorizationToken::new_use_value(0, Bytes::from_static(b"key"));
@@ -388,5 +473,18 @@ mod tests {
         .await
         .is_err()
     );
+
+    // `open-cam` is published under the alias 2.
+    let frame = Bytes::from_static(b"frame");
+    let datagram = Datagram::new_payload(2, 0, 0, Some(128), None, frame.clone(), false);
+    publisher
+      .connection
+      .send_datagram(datagram.serialize().unwrap())
+      .unwrap();
+    wait_for(Event::Object(track_id("open-cam"), frame)).await;
+
+    // Nothing of `secret-cam` is cached, so it goes with its publisher.
+    publisher.connection.close(0, b"");
+    wait_for(Event::Removed(track_id("secret-cam"))).await;
   }
 }

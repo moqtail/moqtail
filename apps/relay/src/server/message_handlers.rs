@@ -69,10 +69,8 @@ impl MessageHandler {
   ) -> Result<(), TerminationCode> {
     // Asked here and not where a request stream opens: a stream may carry another
     // request after its first.
-    if let Some(err) = authorization::message_rejection(&client, &msg) {
-      return stream_handler
-        .send(&ControlMessage::RequestError(Box::new(err)))
-        .await;
+    if authorization::refuse(&client, stream_handler, &msg).await {
+      return Ok(());
     }
 
     let handling_result = match &msg {
@@ -290,10 +288,8 @@ impl MessageHandler {
     context: Arc<SessionContext>,
     namespace_tx: UnboundedSender<ControlMessage>,
   ) -> Result<(), TerminationCode> {
-    if let Some(err) = authorization::message_rejection(&client, &msg) {
-      return stream_handler
-        .send(&ControlMessage::RequestError(Box::new(err)))
-        .await;
+    if authorization::refuse(&client, stream_handler, &msg).await {
+      return Ok(());
     }
 
     match msg {

@@ -14,6 +14,7 @@
 	<br>
 	IETF-compliant MOQ Transport (MOQT) libraries and relay components.<br>
 	Rust and TypeScript tooling for publishers, subscribers, demos and relay deployments.
+	A player fully integrated with Video.js v10.
 </p>
 
 # MOQtail

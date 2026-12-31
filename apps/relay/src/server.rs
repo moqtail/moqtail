@@ -76,6 +76,10 @@ impl Server {
 
     trace!("Server | App. Config.: {:?}", config);
 
+    Self::with_config(config)
+  }
+
+  fn with_config(config: &'static AppConfig) -> Self {
     Server {
       client_manager: ClientManager::new(),
       track_manager: TrackManager::new(),
@@ -138,6 +142,11 @@ impl Server {
       }
     });
 
+    if self.app_config.hop_id.is_some() && self.app_config.peer_ca_file.is_none() {
+      warn!(
+        "`peer_ca_file` is not set: any client that declares a Hop ID joins the mesh as a peer"
+      );
+    }
     for url in &self.app_config.peers {
       tokio::spawn(cluster::run_peer(self.clone(), url.clone()));
     }

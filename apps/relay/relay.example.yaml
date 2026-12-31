@@ -98,6 +98,14 @@ ssts_algorithm_params: []
 peers: []
 # Skip certificate checks when dialing peers (self-signed development certificates).
 peer_no_cert_validation: false
+# CA certificates (PEM) that vouch for mesh relays. A connection that declares a
+# Hop ID then needs a client certificate from one of them. Unset, any client that
+# declares a Hop ID becomes a peer. Read at startup.
+# peer_ca_file: /etc/moqtail/mesh-ca.pem
+# Certificate chain and key this relay presents to the peers it dials. Set both or
+# neither. Read on every dial.
+# peer_cert_file: /etc/moqtail/mesh-cert.pem
+# peer_key_file: /etc/moqtail/mesh-key.pem
 
 # HTTP API under /api/v1 for observing and operating the relay, and the
 # measurements behind it. Off unless api.enable is true.

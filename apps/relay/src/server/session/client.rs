@@ -215,7 +215,7 @@ pub(crate) struct MOQTClient {
 
   /// The Hop ID this peer declared, when both ends negotiated the cluster extension.
   pub peer_hop_id: Option<u64>,
-  /// The RELAY_COST this peer declared (1 when absent).
+  /// The RELAY_COST this peer declared (1 when absent, or when it is no peer).
   pub peer_relay_cost: u64,
   /// The namespaces this relay advertises to this peer, at most one each.
   pub cluster_adverts: Arc<Mutex<HashMap<Tuple, cluster::Advert>>>,
@@ -263,7 +263,10 @@ impl MOQTClient {
     let peer_hop_id = config
       .hop_id
       .and(cluster::setup_varint(&client_setup, cluster::HOP_ID));
-    let peer_relay_cost = cluster::setup_varint(&client_setup, cluster::RELAY_COST).unwrap_or(1);
+    // Only a peer prices its routes: an ordinary client could undercut the others.
+    let peer_relay_cost = peer_hop_id
+      .and(cluster::setup_varint(&client_setup, cluster::RELAY_COST))
+      .unwrap_or(1);
 
     MOQTClient {
       connection_id,

@@ -91,9 +91,40 @@ A relay dials its [mesh](/relay/clustering) peers over raw QUIC and checks their
 
 `peer_no_cert_validation: true` turns that check off. Use it only between development relays with self-signed certificates: with it, anyone who can intercept the connection can pose as a peer.
 
+### Make a mesh CA
+
+A mesh CA lets a relay check the peers that dial it. Use your own CA: public CAs such as Let's Encrypt do not issue certificates for clients. These commands need OpenSSL 3.
+
+Make the CA once:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -days 3650 -subj "/CN=mesh CA" -keyout mesh-ca.key -out mesh-ca.pem
+```
+
+Then make a certificate for each relay that dials others:
+
+```sh
+openssl req -x509 -CA mesh-ca.pem -CAkey mesh-ca.key \
+  -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -days 365 -subj "/CN=relay-a" \
+  -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=clientAuth" \
+  -keyout mesh-key.pem -out mesh-cert.pem
+```
+
+Copy `mesh-ca.pem` to the relays that accept peers, and `mesh-cert.pem` with `mesh-key.pem` to the relay they were made for. Keep `mesh-ca.key` off the relays: whoever has it can join the mesh. [Build a relay mesh](/relay/clustering#_4-check-who-may-join) shows the keys to set.
+
+### Renew mesh certificates
+
+A relay reads its mesh certificate each time it dials, so replace the two files before the certificate expires. No restart is needed, and an open link stays up.
+
+`peer_ca_file` is read at startup. To change the CA, put the old and the new CA certificate in the file and restart the relays that accept peers. Then replace the mesh certificates, take the old CA out and restart again.
+
+There is no revocation list. To shut out a relay whose key was stolen, change the CA.
+
 ## More information
 
 - [Transports](/guide/concepts/transports), for why browsers are strict about WebTransport certificates
 - [Install the relay](/relay/install)
 - [Relay CLI](/relay/reference/cli): `--cert-file` and `--key-file`
-- [Configuration file](/relay/reference/config): `cert_file`, `key_file` and `peer_no_cert_validation`
+- [Configuration file](/relay/reference/config): `cert_file`, `key_file` and the `peer_` keys

@@ -75,7 +75,7 @@ When a busy relay should turn new requests away rather than slow down for everyo
 max_active_requests: 5000
 ```
 
-Once this many request streams are being served across the relay, it resets new ones with EXCESSIVE_LOAD. The default, `0`, turns this off. Separately, `max_request_streams` (10000 by default) limits the request streams one peer may have open at a time.
+Once this many request streams are being served across the relay, it resets new ones with EXCESSIVE_LOAD. The default, `0`, turns this off. Separately, `max_request_streams` (100 by default) limits the request streams one peer may have open at a time.
 
 ## Log objects and tokens
 

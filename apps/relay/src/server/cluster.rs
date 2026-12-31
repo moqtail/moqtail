@@ -107,19 +107,27 @@ impl ClusterState {
   /// Every peer this relay dials and its link, by configured URL.
   #[cfg(feature = "observability")]
   pub(crate) fn links(&self) -> HashMap<String, PeerLink> {
-    self.links.lock().unwrap().clone()
+    self.links.lock().unwrap_or_else(|e| e.into_inner()).clone()
   }
 
   fn note_goaway(&self, remote: SocketAddr, hint: GoAwayHint) {
-    self.goaways.lock().unwrap().insert(remote, hint);
+    self
+      .goaways
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .insert(remote, hint);
   }
 
   fn take_goaway(&self, remote: SocketAddr) -> Option<GoAwayHint> {
-    self.goaways.lock().unwrap().remove(&remote)
+    self
+      .goaways
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(&remote)
   }
 
   fn link_up(&self, url: &str, remote: SocketAddr) {
-    let mut links = self.links.lock().unwrap();
+    let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
     let link = links.entry(url.to_string()).or_default();
     *link = PeerLink {
       up: true,
@@ -130,7 +138,7 @@ impl ClusterState {
   }
 
   fn link_down(&self, url: &str, error: String) {
-    let mut links = self.links.lock().unwrap();
+    let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
     let link = links.entry(url.to_string()).or_default();
     // A failed redial of a link already down keeps the time it went down.
     if link.up || link.since.is_none() {
@@ -902,6 +910,36 @@ mod tests {
     );
     // No timeout named: the usual delay.
     assert_eq!(next_dial(Some(&hint(None, 0))), (None, REDIAL_DELAY));
+  }
+
+  /// Otherwise the task that dials a peer would panic too, and never dial it again.
+  #[test]
+  fn a_panic_under_the_link_locks_does_not_stop_link_tracking() {
+    let state = Arc::new(ClusterState::default());
+    let panicked = {
+      let state = state.clone();
+      std::thread::spawn(move || {
+        let _links = state.links.lock().unwrap();
+        let _goaways = state.goaways.lock().unwrap();
+        panic!("poisons the locks");
+      })
+    };
+    assert!(panicked.join().is_err());
+
+    let remote: SocketAddr = "127.0.0.1:4703".parse().unwrap();
+    let hint = GoAwayHint {
+      uri: None,
+      timeout: Duration::ZERO,
+    };
+    state.link_up("moqt://b:4433", remote);
+    state.note_goaway(remote, hint.clone());
+    assert_eq!(state.take_goaway(remote), Some(hint));
+    state.link_down("moqt://b:4433", "closed".to_string());
+
+    let links = state.links.lock().unwrap_or_else(|e| e.into_inner());
+    let link = &links["moqt://b:4433"];
+    assert!(!link.up);
+    assert_eq!(link.last_error.as_deref(), Some("closed"));
   }
 
   #[test]

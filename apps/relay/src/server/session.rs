@@ -286,7 +286,7 @@ impl Session {
     {
       Ok(client) => client,
       Err(e) => {
-        context.connection.close(0u32, b"Setup failed");
+        Self::close_session(context.clone(), TerminationCode::NoError, "Setup failed");
         relay_hooks::reporter().connection_failed("setup");
         return Err(e);
       }
@@ -394,6 +394,10 @@ impl Session {
     error_code: TerminationCode,
     msg: &str,
   ) {
+    // Closing again would replace the reason the peer gave, which `run_peer` reports.
+    if context.connection.close_reason().is_some() {
+      return;
+    }
     context
       .connection
       .close(error_code.to_u32(), msg.as_bytes());
@@ -1009,6 +1013,27 @@ impl Session {
           }
         }
       }
+    }
+
+    // A Hop ID is only a claim. The TLS handshake already refused a certificate the
+    // mesh CA did not issue, so having one is the proof. A peer this relay dialed
+    // proved itself with its server certificate.
+    if !outbound
+      && context.server_config.hop_id.is_some()
+      && context.server_config.peer_ca_file.is_some()
+      && cluster::setup_varint(&client_setup, cluster::HOP_ID).is_some()
+      && !matches!(&context.connection, TransportConnection::Quic(c) if c.peer_identity().is_some())
+    {
+      warn!(
+        "Refusing {}: it declared a Hop ID without a mesh certificate",
+        context.connection.remote_address()
+      );
+      Self::close_session(
+        context.clone(),
+        TerminationCode::Unauthorized,
+        "Hop ID without a mesh certificate",
+      );
+      return Err(TerminationCode::Unauthorized);
     }
 
     let client = MOQTClient::new(

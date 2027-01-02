@@ -50,7 +50,42 @@ peer_no_cert_validation: true
 With the check off, anyone who can answer at a peer's address is taken for that peer. Use it only for development.
 :::
 
-## 4. Set relay costs
+## 4. Check who may join
+
+Step 3 covers the relay you dial. For the other direction, give the relays a mesh CA: a small certificate authority of your own. Without one, any client that declares a Hop ID becomes a peer. It then sees every namespace and can draw requests to itself.
+
+[Make the mesh CA and a certificate for each relay that dials](/relay/certificates#make-a-mesh-ca). On a relay that dials others, set the certificate it presents:
+
+```yaml
+peer_cert_file: /etc/moqtail/mesh-cert.pem
+peer_key_file: /etc/moqtail/mesh-key.pem
+```
+
+On a relay that accepts peers, set the CA to check them against:
+
+```yaml
+peer_ca_file: /etc/moqtail/mesh-ca.pem
+```
+
+A connection that declares a Hop ID without a certificate from this CA is closed. Clients that declare no Hop ID connect as before. Every relay with a certificate is trusted equally: the certificate does not say which Hop ID it may use.
+
+To turn this on in a running mesh, restart the relays in this order, so that no link is refused:
+
+1. Upgrade every relay to a version that has these keys.
+2. Set `peer_cert_file` and `peer_key_file` on the relays that dial.
+3. Set `peer_ca_file` on every relay with a `hop_id`.
+
+If only trusted clients can reach the relays, for example during development, you can leave the mesh open:
+
+```yaml
+allow_insecure_mesh: true
+```
+
+::: warning
+A relay with a `hop_id` and neither `peer_ca_file` nor `allow_insecure_mesh: true` logs a warning at startup. A later release will refuse to start.
+:::
+
+## 5. Set relay costs
 
 This step is optional. `relay_cost` is what this relay charges for its own egress. It declares the cost to its peers when a session starts:
 
@@ -69,6 +104,9 @@ cert_file: /etc/moqtail/cert.pem
 key_file: /etc/moqtail/key.pem
 hop_id: 1
 peers: [moqt://relay-b.example.com:4433]
+peer_ca_file: /etc/moqtail/mesh-ca.pem
+peer_cert_file: /etc/moqtail/mesh-cert.pem
+peer_key_file: /etc/moqtail/mesh-key.pem
 api:
   enable: true
 ```
@@ -79,6 +117,7 @@ Relay B's `relay-b.yaml` lists no peers, but still has a Hop ID:
 cert_file: /etc/moqtail/cert.pem
 key_file: /etc/moqtail/key.pem
 hop_id: 2
+peer_ca_file: /etc/moqtail/mesh-ca.pem
 api:
   enable: true
 ```
@@ -100,6 +139,8 @@ Cluster peer moqt://relay-b.example.com:4433 connected to moqt://relay-b.example
 ```
 
 When the peer cannot be reached, it logs `Cluster peer <url> unreachable at <url>: <reason>` and tries again every second.
+
+When relay B refuses relay A's mesh certificate, relay A logs `connected`, then `disconnected` with the reason, and tries again. The reason also shows in `last_error` below. `Hop ID without a mesh certificate` means that relay A presented none.
 
 On either relay, `/api/v1/cluster` shows its Hop ID, each link it dials and each open peer session:
 
@@ -153,5 +194,6 @@ A relay that shuts down gracefully sends GOAWAY to its peers too. Each peer clos
 ## More information
 
 - [How the relay forwards](/guide/concepts/relay), including how the mesh picks routes
+- [Set up TLS certificates](/relay/certificates), for the mesh CA
 - [Configuration file](/relay/reference/config)
 - [Monitor the relay](/relay/observability)

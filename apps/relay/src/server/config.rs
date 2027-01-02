@@ -32,7 +32,9 @@ use wtransport::quinn::congestion::BbrConfig;
 use wtransport::quinn::{self, TransportConfig};
 use wtransport::tls::WEBTRANSPORT_ALPN;
 use wtransport::tls::rustls;
+use wtransport::tls::rustls::pki_types::pem::PemObject;
 use wtransport::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use wtransport::tls::rustls::server::WebPkiClientVerifier;
 
 /// Cache expiration strategy
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -267,6 +269,15 @@ pub struct AppConfig {
   pub peers: Vec<String>,
   /// Skip certificate validation when dialing `peers` (self-signed dev certs).
   pub peer_no_cert_validation: bool,
+  /// PEM file of the CA certificates that vouch for mesh relays. With it set, a
+  /// connection that declares a Hop ID needs a client certificate from one of them.
+  /// Unset, any client that declares a Hop ID becomes a peer.
+  pub peer_ca_file: Option<String>,
+  /// Accept that, without `peer_ca_file`, any client can join the mesh as a peer.
+  pub allow_insecure_mesh: bool,
+  /// PEM certificate chain this relay presents to the `peers` it dials, and its key.
+  pub peer_cert_file: Option<String>,
+  pub peer_key_file: Option<String>,
   /// The HTTP API and the measurements behind it, under `api:`; the fields are
   /// documented on `relay_hooks::settings::ApiSettings`.
   pub api: ApiSettings,
@@ -311,7 +322,27 @@ impl AppConfig {
     if !self.peers.is_empty() && self.hop_id.is_none() {
       anyhow::bail!("`peers` needs `hop_id`: without one the relay joins no mesh");
     }
+    if self.peer_cert_file.is_some() != self.peer_key_file.is_some() {
+      anyhow::bail!("`peer_cert_file` and `peer_key_file` need each other");
+    }
+    if self.allow_insecure_mesh && self.peer_ca_file.is_some() {
+      anyhow::bail!("`allow_insecure_mesh` and `peer_ca_file` contradict each other: set one");
+    }
     Ok(())
+  }
+
+  /// What to warn about at startup when nothing checks who joins the mesh.
+  pub(crate) fn insecure_mesh_warning(&self) -> Option<&'static str> {
+    if self.hop_id.is_none() || self.peer_ca_file.is_some() {
+      return None;
+    }
+    Some(if self.allow_insecure_mesh {
+      "`allow_insecure_mesh` is set: any client that declares a Hop ID joins the mesh as a peer"
+    } else {
+      "`peer_ca_file` is not set: any client that declares a Hop ID joins the mesh as a peer. \
+       A later release will refuse to start like this: set `peer_ca_file`, or \
+       `allow_insecure_mesh: true` to keep the mesh open"
+    })
   }
 
   fn finalize(mut self) -> Self {
@@ -363,7 +394,7 @@ impl AppConfig {
       }
     };
 
-    let mut tls_config = server_tls_config(&identity)?;
+    let mut tls_config = server_tls_config(&identity, self.peer_ca_file.as_deref())?;
 
     for version in SUPPORTED_VERSIONS.replace(" ", "").split(",") {
       tls_config.alpn_protocols.push(version.as_bytes().to_vec());
@@ -436,7 +467,14 @@ impl AppConfig {
 /// TLS 1.3 with `h3` ALPN, like wtransport's default, but on aws-lc-rs: ring has no
 /// X25519MLKEM768, so a client offering only that key share (picoquic's default) would
 /// get a HelloRetryRequest instead of a handshake.
-fn server_tls_config(identity: &Identity) -> Result<rustls::ServerConfig> {
+///
+/// With `peer_ca_file`, clients are asked for a certificate from one of its CAs. It
+/// stays optional, since ordinary clients share the port; one that does not verify
+/// fails the handshake.
+fn server_tls_config(
+  identity: &Identity,
+  peer_ca_file: Option<&str>,
+) -> Result<rustls::ServerConfig> {
   let certs = identity
     .certificate_chain()
     .as_slice()
@@ -445,14 +483,35 @@ fn server_tls_config(identity: &Identity) -> Result<rustls::ServerConfig> {
     .collect();
   let key = PrivateKeyDer::try_from(identity.private_key().secret_der().to_vec())
     .map_err(|e| anyhow::anyhow!("invalid private key: {e}"))?;
-  let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-    rustls::crypto::aws_lc_rs::default_provider(),
-  ))
-  .with_protocol_versions(&[&rustls::version::TLS13])?
-  .with_no_client_auth()
-  .with_single_cert(certs, key)?;
+  let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+  let client_verifier = match peer_ca_file {
+    Some(path) => {
+      let mut roots = rustls::RootCertStore::empty();
+      for cert in read_certs(path)? {
+        roots
+          .add(cert)
+          .with_context(|| format!("invalid CA certificate in {path}"))?;
+      }
+      WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .allow_unauthenticated()
+        .build()
+        .with_context(|| format!("cannot use the CA certificates in {path}"))?
+    }
+    None => WebPkiClientVerifier::no_client_auth(),
+  };
+  let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_client_cert_verifier(client_verifier)
+    .with_single_cert(certs, key)?;
   tls_config.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
   Ok(tls_config)
+}
+
+/// The certificates in a PEM file, in order.
+pub(crate) fn read_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
+  CertificateDer::pem_file_iter(path)
+    .and_then(|certs| certs.collect())
+    .with_context(|| format!("cannot read certificates from {path}"))
 }
 
 /// Binds a UDP socket on `addr`. An IPv6 address gets dual-stack explicitly enabled,
@@ -579,6 +638,39 @@ mod tests {
       ..Default::default()
     };
     assert!(config.check_cluster().is_ok());
+  }
+
+  #[test]
+  fn a_peer_certificate_needs_its_key() {
+    let config = AppConfig {
+      peer_cert_file: Some("peer.pem".to_string()),
+      ..Default::default()
+    };
+    assert!(config.check_cluster().is_err());
+  }
+
+  #[test]
+  fn a_mesh_that_checks_nobody_warns_until_it_is_allowed() {
+    let warning = |hop_id, ca: Option<&str>, allow_insecure_mesh| {
+      let config = AppConfig {
+        hop_id,
+        peer_ca_file: ca.map(String::from),
+        allow_insecure_mesh,
+        ..Default::default()
+      };
+      config
+        .check_cluster()
+        .map(|()| config.insecure_mesh_warning())
+    };
+    let ca = Some("mesh-ca.pem");
+
+    assert_eq!(warning(None, None, false).unwrap(), None, "no mesh");
+    assert_eq!(warning(Some(1), ca, false).unwrap(), None, "checked");
+    let unset = warning(Some(1), None, false).unwrap().unwrap();
+    assert!(unset.contains("will refuse to start"));
+    let allowed = warning(Some(1), None, true).unwrap().unwrap();
+    assert!(!allowed.contains("will refuse to start"));
+    assert!(warning(Some(1), ca, true).is_err(), "contradictory");
   }
 
   #[test]
@@ -736,7 +828,7 @@ mod tests {
   #[test]
   fn the_server_tls_offers_x25519mlkem768() {
     let identity = Identity::self_signed(["localhost"]).unwrap();
-    let tls = server_tls_config(&identity).unwrap();
+    let tls = server_tls_config(&identity, None).unwrap();
     assert!(
       tls
         .crypto_provider()

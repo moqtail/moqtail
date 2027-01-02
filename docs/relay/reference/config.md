@@ -21,6 +21,9 @@ The relay also refuses to start when:
 | `dedup_retained_groups` | above 1000                                                         |
 | `ssts_algorithms`       | it lists an id the relay does not implement                        |
 | `peers`                 | it is not empty and `hop_id` is not set                            |
+| `peer_cert_file`        | `peer_key_file` is not set, or the other way around                |
+| `peer_ca_file`          | the file cannot be read or holds no usable CA certificate          |
+| `allow_insecure_mesh`   | it is `true` and `peer_ca_file` is set                             |
 | `api`                   | see [startup refusals](/relay/reference/http-api#startup-refusals) |
 
 `io_sockets` is not refused: values outside 1 to 256 are clamped.

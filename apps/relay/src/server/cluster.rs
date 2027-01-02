@@ -26,10 +26,11 @@
 //! publish under them.
 
 use crate::server::Server;
+use crate::server::config::read_certs;
 use crate::server::session::Session;
 use crate::server::session::client::MOQTClient;
 use crate::server::session::session_context::SessionContext;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use moqtail::model::common::pair::KeyValuePair;
 use moqtail::model::common::tuple::Tuple;
 use moqtail::model::control::constant::SUPPORTED_VERSIONS;
@@ -53,6 +54,9 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::{info, warn};
 use wtransport::quinn;
 use wtransport::tls;
+use wtransport::tls::rustls::pki_types::PrivateKeyDer;
+use wtransport::tls::rustls::pki_types::pem::PemObject;
+use wtransport::tls::rustls::sign::{CertifiedKey, SingleCertAndKey};
 
 /// HOP_ID Setup Option.
 pub(crate) const HOP_ID: u64 = 0x40B54;
@@ -317,6 +321,14 @@ async fn dial(server: &Server, authority: &str) -> Result<quinn::Connection> {
   } else {
     tls::client::build_default_tls_config(Arc::new(tls::build_native_cert_store()), None)
   };
+  // Read on every dial, so a renewed certificate is used from the next one on.
+  if let (Some(cert_file), Some(key_file)) = (&config.peer_cert_file, &config.peer_key_file) {
+    let key = PrivateKeyDer::from_pem_file(key_file)
+      .with_context(|| format!("cannot read the private key from {key_file}"))?;
+    let certified =
+      CertifiedKey::from_der(read_certs(cert_file)?, key, tls_config.crypto_provider())?;
+    tls_config.client_auth_cert_resolver = Arc::new(SingleCertAndKey::from(certified));
+  }
   // Raw QUIC: the ALPN is the MOQT version, which is how the peer's demux tells it
   // from WebTransport.
   tls_config.alpn_protocols = SUPPORTED_VERSIONS
@@ -865,6 +877,131 @@ fn subscribe_tracks(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::server::config::AppConfig;
+  use wtransport::Identity;
+
+  /// Writes a self-signed certificate and its key, and returns their paths. As a CA
+  /// file, the certificate vouches for itself alone.
+  async fn certificate(dir: &std::path::Path, name: &str) -> (String, String) {
+    let identity = Identity::self_signed(["localhost"]).unwrap();
+    let cert = dir.join(format!("{name}.pem"));
+    let key = dir.join(format!("{name}.key"));
+    let chain = identity.certificate_chain();
+    chain.store_pemfile(&cert).await.unwrap();
+    let secret = identity.private_key();
+    secret.store_secret_pemfile(&key).await.unwrap();
+    let path = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
+    (path(cert), path(key))
+  }
+
+  /// A relay with Hop ID 1 that accepts connections, and where to dial it.
+  async fn accepting_relay(
+    dir: &std::path::Path,
+    peer_ca_file: Option<String>,
+  ) -> (Server, String) {
+    let (cert_file, key_file) = certificate(dir, "server").await;
+    let server = Server::with_config(Box::leak(Box::new(AppConfig {
+      bind: "127.0.0.1:0".parse().unwrap(),
+      cert_file,
+      key_file,
+      hop_id: Some(1),
+      peer_ca_file,
+      ..Default::default()
+    })));
+    let (endpoints, quic_config) = server.app_config.build_quic_endpoints().await.unwrap();
+    let endpoint = endpoints[0].clone();
+    let authority = endpoint.local_addr().unwrap().to_string();
+    let accepting = server.clone();
+    tokio::spawn(async move {
+      while let Some(incoming) = endpoint.accept().await {
+        let _ = Server::accept_incoming(incoming, accepting.clone(), &quic_config).await;
+      }
+    });
+    (server, authority)
+  }
+
+  /// Dials `authority` and returns the Hop ID the accepting relay took the connection
+  /// for, or why the connection was closed.
+  async fn join(
+    accepting: &Server,
+    authority: &str,
+    hop_id: Option<u64>,
+    certificate: Option<(String, String)>,
+  ) -> std::result::Result<Option<u64>, String> {
+    let (peer_cert_file, peer_key_file) = certificate.unzip();
+    let dialing = Server::with_config(Box::leak(Box::new(AppConfig {
+      hop_id,
+      peer_no_cert_validation: true,
+      peer_cert_file,
+      peer_key_file,
+      ..Default::default()
+    })));
+    let connection = dial(&dialing, authority).await.map_err(|e| e.to_string())?;
+    let _ = Session::connect_quic(
+      connection.clone(),
+      dialing,
+      authority.to_string(),
+      String::new(),
+    )
+    .await;
+    let joined = async {
+      loop {
+        if let Some(client) = accepting
+          .client_manager
+          .clients
+          .read()
+          .await
+          .values()
+          .next()
+        {
+          return client.peer_hop_id;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+      tokio::select! {
+        hop_id = joined => Ok(hop_id),
+        reason = connection.closed() => Err(reason.to_string()),
+      }
+    })
+    .await
+    .expect("the connection joins or closes")
+  }
+
+  #[tokio::test]
+  async fn a_hop_id_needs_a_certificate_from_the_mesh_ca() {
+    let dir = std::env::temp_dir().join(format!("relay-peer-ca-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mesh = certificate(&dir, "mesh").await;
+    let stranger = certificate(&dir, "stranger").await;
+    let ca = Some(mesh.0.clone());
+
+    let (relay, authority) = accepting_relay(&dir, ca.clone()).await;
+    assert_eq!(
+      join(&relay, &authority, Some(2), Some(mesh)).await,
+      Ok(Some(2))
+    );
+
+    let (relay, authority) = accepting_relay(&dir, ca.clone()).await;
+    let refused = join(&relay, &authority, Some(2), None).await.unwrap_err();
+    assert!(refused.contains("mesh certificate"), "{refused}");
+    assert!(
+      join(&relay, &authority, Some(2), Some(stranger))
+        .await
+        .is_err()
+    );
+    assert!(relay.client_manager.clients.read().await.is_empty());
+
+    // An ordinary client declares no Hop ID and needs no certificate.
+    assert_eq!(join(&relay, &authority, None, None).await, Ok(None));
+
+    // Without a CA, a Hop ID is enough.
+    let (relay, authority) = accepting_relay(&dir, None).await;
+    assert_eq!(join(&relay, &authority, Some(2), None).await, Ok(Some(2)));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
 
   #[test]
   fn a_peer_url_splits_into_authority_and_path() {

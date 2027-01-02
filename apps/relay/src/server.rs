@@ -76,6 +76,10 @@ impl Server {
 
     trace!("Server | App. Config.: {:?}", config);
 
+    Self::with_config(config)
+  }
+
+  fn with_config(config: &'static AppConfig) -> Self {
     Server {
       client_manager: ClientManager::new(),
       track_manager: TrackManager::new(),
@@ -138,6 +142,9 @@ impl Server {
       }
     });
 
+    if let Some(warning) = self.app_config.insecure_mesh_warning() {
+      warn!("{warning}");
+    }
     for url in &self.app_config.peers {
       tokio::spawn(cluster::run_peer(self.clone(), url.clone()));
     }

@@ -119,5 +119,5 @@ By default, `per-subscription`, each subscription gets a new Track Alias, unique
 - [Configuration file](/relay/reference/config): every key, its default and the startup checks
 - [Relay CLI](/relay/reference/cli): `--config`, `--bind`, `--cert-file` and `--key-file`
 - [Monitor the relay](/relay/observability), for the `api:` section
-- [Build a relay mesh](/relay/clustering), for `hop_id`, `peers` and `relay_cost`
+- [Build a relay mesh](/relay/clustering), for `hop_id`, `peers`, `relay_cost` and the mesh certificates
 - [Run the relay in production](/relay/production), for `RUST_LOG`, sockets and buffers

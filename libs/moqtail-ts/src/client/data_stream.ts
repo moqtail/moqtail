@@ -26,7 +26,13 @@ import type { Emitter } from '@/util/emitter'
 import { logger } from '@/util/logger'
 import { DataStreamReporter, type FullTrackNameOf } from './data_event'
 import type { ClientEvents } from './types'
-import { asStreamResetError, isSessionClosed, streamResetCodeOf, streamResetReason } from '@/client/util/stream_reset'
+import {
+  asStreamResetError,
+  isSessionClosed,
+  PeerStreamResetError,
+  streamResetCodeOf,
+  streamResetReason,
+} from '@/client/util/stream_reset'
 import { withTimeout } from '@/client/util/timeout'
 
 export class SendStream {
@@ -182,16 +188,11 @@ export class RecvStream {
         }
 
         const { done, value } = readResult
-        if (done) {
-          throw new ProtocolViolationError(
-            'RecvStream.new',
-            internalBuffer.length > 0
-              ? 'Stream closed with incomplete header data.'
-              : 'Stream closed before any header data received.',
-          )
-        }
         if (value) {
           internalBuffer.putBytes(value)
+        }
+        if (done && internalBuffer.length === 0) {
+          throw new ProtocolViolationError('RecvStream.new', 'Stream closed before any header data received.')
         }
         try {
           internalBuffer.checkpoint()
@@ -201,6 +202,9 @@ export class RecvStream {
         } catch (e) {
           if (e instanceof NotEnoughBytesError) {
             internalBuffer.restore()
+            if (done) {
+              throw new ProtocolViolationError('RecvStream.new', 'Stream closed with incomplete header data.')
+            }
             continue
           } else {
             throw e
@@ -289,6 +293,15 @@ export class RecvStream {
         }
 
         const { done, value } = readResult
+        if (value) {
+          lastReadAt = performance.now()
+          if (this.#internalBuffer.remaining === 0) {
+            firstReadAt = lastReadAt
+            firstReadBytes = value.length
+          }
+
+          this.#internalBuffer.putBytes(value)
+        }
         if (done) {
           // Stopping reading ends the pending read the same way a FIN does
           if (this.#stopped) {
@@ -296,6 +309,11 @@ export class RecvStream {
             logger.debug('data_stream', `RecvStream stopped type=${this.header.type} code=${code}`)
             this.#reporter.end('reset', code)
             if (this.#stopped.stream === 'open') controller.close()
+          } else if (value && value.byteLength > 0) {
+            // A reader may hand back its final non-empty chunk together with
+            // `done`. Parse that chunk before deciding whether FIN left a partial
+            // object behind.
+            continue
           } else if (this.#internalBuffer.remaining > 0) {
             logger.error(
               'data_stream',
@@ -314,15 +332,6 @@ export class RecvStream {
             controller.close()
           }
           break
-        }
-        if (value) {
-          lastReadAt = performance.now()
-          if (this.#internalBuffer.remaining === 0) {
-            firstReadAt = lastReadAt
-            firstReadBytes = value.length
-          }
-
-          this.#internalBuffer.putBytes(value)
         }
       }
     } catch (error) {
@@ -435,6 +444,118 @@ if (import.meta.vitest) {
         const { value: receivedObject } = await receivePromise
         expect(receivedObject).toEqual(fetchObject)
         reader.releaseLock()
+      })
+    })
+
+    describe('final chunk delivered with done', () => {
+      // A reader that returns its last bytes in the same result as `done`.
+      const finalChunkStream = (...chunks: Uint8Array[]) => {
+        const results = chunks.map((value, i) => ({ done: i === chunks.length - 1, value }))
+        const reader = {
+          read: async () => results.shift() ?? { done: true, value: undefined },
+          cancel: async () => {},
+          releaseLock: () => {},
+        }
+        return { getReader: () => reader } as unknown as ReadableStream<Uint8Array>
+      }
+      const headerType = SubgroupHeaderType.fromProperties(false, 0, false)
+      const header = Header.newSubgroup(headerType, 0n, 0n, 0, 0)
+      const object = SubgroupObject.newWithPayload(1, null, new Uint8Array([1, 2, 3]))
+
+      test('parses an object whose last bytes arrive with done', async () => {
+        const bytes = object.serialize(undefined, headerType).toUint8Array()
+        const recv = await RecvStream.new(
+          finalChunkStream(header.serialize().toUint8Array(), bytes.slice(0, -1), bytes.slice(-1)),
+        )
+        const reader = recv.stream.getReader()
+        expect(await reader.read()).toEqual({ done: false, value: object })
+        expect(await reader.read()).toEqual({ done: true, value: undefined })
+      })
+
+      test('parses a header and object delivered in one chunk with done', async () => {
+        const recv = await RecvStream.new(
+          finalChunkStream(
+            new Uint8Array([
+              ...header.serialize().toUint8Array(),
+              ...object.serialize(undefined, headerType).toUint8Array(),
+            ]),
+          ),
+        )
+        expect(recv.header).toEqual(header)
+        const reader = recv.stream.getReader()
+        expect(await reader.read()).toEqual({ done: false, value: object })
+        expect(await reader.read()).toEqual({ done: true, value: undefined })
+      })
+
+      test('still rejects an incomplete object left at done', async () => {
+        const bytes = object.serialize(undefined, headerType).toUint8Array()
+        const recv = await RecvStream.new(finalChunkStream(header.serialize().toUint8Array(), bytes.slice(0, -1)))
+        await expect(recv.stream.getReader().read()).rejects.toThrow(/incomplete object data/i)
+      })
+
+      test('still rejects an incomplete header left at done', async () => {
+        await expect(RecvStream.new(finalChunkStream(header.serialize().toUint8Array().slice(0, -1)))).rejects.toThrow(
+          /incomplete header data/i,
+        )
+      })
+
+      // A partial tail at FIN could come from the reader dropping its final
+      // chunk, or from a producer that really FINs mid-object. The relay only
+      // ever writes whole objects, so drive this reader from such a producer at
+      // every split point and through a mid-object loss.
+      describe('whole-object producer: no partial tail at any split, loss is a reset', () => {
+        const objects = [5, 300, 1].map((n, i) =>
+          SubgroupObject.newWithPayload(i + 1, null, new Uint8Array(n).fill(i + 1)),
+        )
+        const wire = new Uint8Array([
+          ...header.serialize().toUint8Array(),
+          ...objects.flatMap((o, i) => [
+            ...o.serialize(i === 0 ? undefined : objects[i - 1]!.objectId, headerType).toUint8Array(),
+          ]),
+        ])
+        const readAll = async (recv: RecvStream) => {
+          const reader = recv.stream.getReader()
+          const got: unknown[] = []
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) return got
+            got.push(value)
+          }
+        }
+
+        test('every split with the final chunk on done delivers every object', async () => {
+          for (let split = 1; split < wire.length; split++) {
+            const recv = await RecvStream.new(finalChunkStream(wire.slice(0, split), wire.slice(split)))
+            expect(await readAll(recv), `split=${split}`).toEqual(objects)
+          }
+        })
+
+        test('losing the tail mid-object surfaces as a reset, never a partial tail', async () => {
+          const reset = streamResetReason(StreamResetCode.DeliveryTimeout)
+          const headerLength = header.serialize().toUint8Array().length
+          for (let split = headerLength + 1; split < wire.length; split++) {
+            const results: Array<ReadableStreamReadResult<Uint8Array> | Error> = [
+              { done: false, value: wire.slice(0, split) },
+              reset,
+            ]
+            const reader = {
+              read: async () => {
+                const next = results.shift()
+                if (next instanceof Error) throw next
+                return next ?? { done: true as const, value: undefined }
+              },
+              cancel: async () => {},
+              releaseLock: () => {},
+            }
+            const recv = await RecvStream.new({ getReader: () => reader } as unknown as ReadableStream<Uint8Array>)
+            const error = await readAll(recv).then(
+              () => undefined,
+              (e: unknown) => e,
+            )
+            expect(error, `split=${split}`).toBeInstanceOf(PeerStreamResetError)
+            expect((error as PeerStreamResetError).code, `split=${split}`).toBe(StreamResetCode.DeliveryTimeout)
+          }
+        })
       })
     })
   })

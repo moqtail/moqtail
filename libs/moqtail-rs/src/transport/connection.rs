@@ -439,7 +439,7 @@ impl TransportConnection {
   /// Closes the connection with an application error code and reason.
   pub fn close(&self, error_code: u32, reason: &[u8]) {
     match self {
-      Self::WebTransport(c) => c.close(error_code.into(), reason),
+      Self::WebTransport(c) => c.abort(error_code.into(), reason),
       Self::Quic(c) => c.close(error_code.into(), reason),
     }
   }

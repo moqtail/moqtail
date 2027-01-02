@@ -35,7 +35,7 @@ impl CloseSession for TransportConnection {
   /// browser reports a bare QUIC close as "Connection lost" with code 0.
   fn close_session(&self, error_code: u32, reason: &[u8]) {
     match self {
-      Self::WebTransport(c) => c.close_session(error_code, reason),
+      Self::WebTransport(c) => c.close(error_code, String::from_utf8_lossy(reason)),
       Self::Quic(_) => self.close(error_code, reason),
     }
   }

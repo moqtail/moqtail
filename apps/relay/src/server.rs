@@ -248,43 +248,54 @@ impl Server {
       let _ = quic_server_config;
       None
     };
-    let connecting = match own_config {
+    let mut connecting = match own_config {
       Some(config) => incoming.accept_with(config)?,
       None => incoming.accept()?,
     };
 
-    // quinn reports handshake data on the first ClientHello, before a HelloRetryRequest's
-    // ALPN is chosen, so the ALPN is read only once the handshake completes.
-    let connection = connecting.await?;
-    let protocol = connection
-      .handshake_data()
-      .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-      .and_then(|data| data.protocol);
+    let protocol = tokio::time::timeout(HANDSHAKE_TIMEOUT, negotiated_alpn(&mut connecting))
+      .await
+      .map_err(|_| anyhow::anyhow!("no ALPN protocol negotiated in time"))??;
 
-    match protocol.as_deref() {
-      Some(b"h3") => {
+    match protocol.as_slice() {
+      b"h3" => {
         trace!(remote = %remote_addr, "demuxed incoming QUIC connection as WebTransport (h3)");
-        let session_request = IncomingSessionFuture::with_quic_connection(connection).await?;
+        let session_request = IncomingSessionFuture::with_quic_connecting(connecting).await?;
         Session::accept_webtransport(session_request, server)
           .await
           .map(|_| ())
       }
-      Some(other) => {
+      other => {
         trace!(
           remote = %remote_addr,
           alpn = %String::from_utf8_lossy(other),
           "demuxed incoming QUIC connection as raw QUIC"
         );
+        let connection = connecting.await?;
         Session::accept_quic(connection, server).await.map(|_| ())
       }
-      None => {
-        warn!(
-          remote = %remote_addr,
-          "QUIC connection completed handshake with no negotiated ALPN protocol; rejecting"
-        );
-        Err(anyhow::anyhow!("no ALPN protocol negotiated"))
-      }
     }
+  }
+}
+
+/// How long a peer may take to get through the part of the handshake that picks the ALPN.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The ALPN protocol picked in the handshake. quinn signals handshake data once, on the
+/// first ClientHello. When the relay answers that with a HelloRetryRequest, the ALPN is
+/// picked only on the second one, so the data is read again until it is there. Waiting
+/// for the whole handshake instead would use up the `Connecting` wtransport needs.
+async fn negotiated_alpn(connecting: &mut quinn::Connecting) -> Result<Vec<u8>> {
+  loop {
+    let handshake_data = connecting.handshake_data().await?;
+    let protocol = handshake_data
+      .downcast::<quinn::crypto::rustls::HandshakeData>()
+      .ok()
+      .and_then(|data| data.protocol);
+    if let Some(protocol) = protocol {
+      return Ok(protocol);
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
   }
 }
 
@@ -367,38 +378,9 @@ fn init_logging(config: &AppConfig) {
 mod tests {
   use super::*;
   use moqtail::model::control::constant::SUPPORTED_VERSIONS;
+  use wtransport::config::{DnsLookupFuture, DnsResolver};
   use wtransport::tls::rustls;
-  use wtransport::tls::rustls::crypto::{ActiveKeyExchange, SharedSecret, SupportedKxGroup};
-  use wtransport::tls::rustls::{NamedGroup, crypto::ring::kx_group::X25519};
-
-  /// A key exchange that claims to be X25519MLKEM768, which the relay's ring provider
-  /// does not support. Offered first, its key share forces a HelloRetryRequest, as
-  /// a picoquic client does.
-  #[derive(Debug)]
-  struct UnsupportedGroup;
-
-  struct UnsupportedShare(Box<dyn ActiveKeyExchange>);
-
-  impl SupportedKxGroup for UnsupportedGroup {
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
-      Ok(Box::new(UnsupportedShare(X25519.start()?)))
-    }
-    fn name(&self) -> NamedGroup {
-      NamedGroup::X25519MLKEM768
-    }
-  }
-
-  impl ActiveKeyExchange for UnsupportedShare {
-    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, rustls::Error> {
-      self.0.complete(peer)
-    }
-    fn pub_key(&self) -> &[u8] {
-      self.0.pub_key()
-    }
-    fn group(&self) -> NamedGroup {
-      NamedGroup::X25519MLKEM768
-    }
-  }
+  use wtransport::tls::rustls::crypto::aws_lc_rs;
 
   fn test_server() -> Server {
     Server {
@@ -416,25 +398,42 @@ mod tests {
     }
   }
 
-  /// A raw-QUIC client whose first key share the relay rejects with a
-  /// HelloRetryRequest is still demuxed by its ALPN, not closed mid-handshake.
-  #[tokio::test]
-  async fn raw_quic_connection_after_hello_retry_is_accepted() {
-    let identity = wtransport::Identity::self_signed(["localhost"]).unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-      .add(
-        identity.certificate_chain().as_slice()[0]
-          .der()
-          .to_vec()
-          .into(),
-      )
-      .unwrap();
+  #[derive(Debug)]
+  struct FixedResolver(std::net::SocketAddr);
 
-    let mut server_tls = wtransport::tls::server::build_default_tls_config(identity);
-    server_tls
-      .alpn_protocols
-      .push(SUPPORTED_VERSIONS.as_bytes().to_vec());
+  impl DnsResolver for FixedResolver {
+    fn resolve(&self, _host: &str) -> std::pin::Pin<Box<dyn DnsLookupFuture>> {
+      Box::pin(std::future::ready(Ok(Some(self.0))))
+    }
+  }
+
+  /// A relay accepting one connection, and the TLS config of a client speaking `alpn`.
+  /// The relay takes only secp256r1, which the client supports but sends no key share
+  /// for at first, so it answers with a HelloRetryRequest.
+  fn relay_sending_hello_retry(
+    alpn: &[u8],
+  ) -> (
+    std::net::SocketAddr,
+    rustls::ClientConfig,
+    impl Future<Output = (Result<()>, quinn::Endpoint)>,
+  ) {
+    let identity = wtransport::Identity::self_signed(["localhost"]).unwrap();
+    let cert = rustls::pki_types::CertificateDer::from(
+      identity.certificate_chain().as_slice()[0].der().to_vec(),
+    );
+    let key = identity.private_key().secret_der().to_vec();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![aws_lc_rs::kx_group::SECP256R1];
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+      .with_protocol_versions(&[&rustls::version::TLS13])
+      .unwrap()
+      .with_no_client_auth()
+      .with_single_cert(vec![cert], key.try_into().unwrap())
+      .unwrap();
+    server_tls.alpn_protocols = vec![alpn.to_vec()];
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(
       quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
     ));
@@ -442,38 +441,72 @@ mod tests {
       quinn::Endpoint::server(server_config.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
     let relay_addr = endpoint.local_addr().unwrap();
 
-    let relay = tokio::spawn(async move {
+    let relay = async move {
       let incoming = endpoint.accept().await.unwrap();
       let result = Server::accept_incoming(incoming, test_server(), &server_config).await;
       (result, endpoint)
-    });
+    };
 
-    let mut provider = rustls::crypto::ring::default_provider();
-    provider.kx_groups = vec![&UnsupportedGroup, X25519];
-    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-      .with_protocol_versions(&[&rustls::version::TLS13])
-      .unwrap()
-      .with_root_certificates(roots)
-      .with_no_client_auth();
-    client_tls.alpn_protocols = vec![SUPPORTED_VERSIONS.as_bytes().to_vec()];
+    let mut client_tls =
+      rustls::ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![alpn.to_vec()];
+    (relay_addr, client_tls, relay)
+  }
+
+  /// Runs both sides until the relay has accepted the client's connection.
+  async fn connect_and_accept<T, E: std::fmt::Debug>(
+    connect: impl IntoFuture<Output = Result<T, E>>,
+    relay: impl Future<Output = (Result<()>, quinn::Endpoint)>,
+  ) -> T {
+    let both = async { tokio::join!(relay, connect.into_future()) };
+    let ((result, _endpoint), connection) = tokio::time::timeout(Duration::from_secs(5), both)
+      .await
+      .expect("connecting timed out");
+    result.expect("relay rejected the connection");
+    connection.expect("relay closed the connection during the handshake")
+  }
+
+  /// A raw-QUIC client the relay answers with a HelloRetryRequest is still demuxed by
+  /// its ALPN, not closed mid-handshake.
+  #[tokio::test]
+  async fn raw_quic_connection_after_hello_retry_is_accepted() {
+    let (relay_addr, client_tls, relay) = relay_sending_hello_retry(SUPPORTED_VERSIONS.as_bytes());
     let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
       quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
     )));
 
-    let connection = tokio::time::timeout(
-      Duration::from_secs(5),
-      client.connect(relay_addr, "localhost").unwrap(),
-    )
-    .await
-    .expect("handshake timed out")
-    .expect("relay closed the connection during the handshake");
-
-    let (result, _endpoint) = tokio::time::timeout(Duration::from_secs(5), relay)
-      .await
-      .expect("relay accept timed out")
-      .unwrap();
-    result.expect("relay rejected the raw-QUIC connection");
+    let connecting = client.connect(relay_addr, "localhost").unwrap();
+    let connection = connect_and_accept(connecting, relay).await;
     assert!(connection.close_reason().is_none());
+  }
+
+  /// The same for a WebTransport client, which goes on to open its session.
+  #[tokio::test]
+  async fn webtransport_connection_after_hello_retry_is_accepted() {
+    let (relay_addr, client_tls, relay) = relay_sending_hello_retry(b"h3");
+    let client = wtransport::Endpoint::client(
+      wtransport::ClientConfig::builder()
+        .with_bind_default()
+        .with_custom_tls(client_tls)
+        .dns_resolver(FixedResolver(relay_addr))
+        .build(),
+    )
+    .unwrap();
+
+    // quinn reports handshake data early only to a client that sends a server name.
+    let url = format!("https://localhost:{}", relay_addr.port());
+    let options = wtransport::endpoint::ConnectOptions::builder(url)
+      .add_header(
+        "wt-available-protocols",
+        format!("\"{SUPPORTED_VERSIONS}\""),
+      )
+      .build();
+
+    connect_and_accept(client.connect(options), relay).await;
   }
 }

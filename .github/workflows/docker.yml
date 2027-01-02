@@ -16,7 +16,6 @@ on:
       - 'libs/moqtail-ssts/**'
       - 'apps/relay-api/**'
       - 'libs/relay-hooks/**'
-      - 'vendor/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'Dockerfile'

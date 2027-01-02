@@ -134,6 +134,7 @@ async fn run_command(moq_conn: MoqConnection, cli: RunArgs) -> Result<(), anyhow
         track_name: cli.track_name,
         delivery_mode: cli.delivery_mode,
         group_count: cli.group_count,
+        first_group: 0,
         pre_published_groups: cli.pre_published_groups,
         interval: cli.interval,
         objects_per_group: cli.objects_per_group,

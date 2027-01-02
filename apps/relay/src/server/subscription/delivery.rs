@@ -461,7 +461,7 @@ impl Subscription {
             None => self
               .active_subgroup_headers
               .read()
-              .await
+              .unwrap_or_else(|e| e.into_inner())
               .get(&stream_id)
               .cloned(),
           };
@@ -613,7 +613,7 @@ impl Subscription {
     let Some(group_objects) = self.cache.get_group(group_id).await else {
       return false;
     };
-    let objects = group_objects.read().await;
+    let objects = group_objects.read().unwrap_or_else(|e| e.into_inner());
     cached_head_available(&objects, subgroup_id)
       && cache_repair_needed(&objects, subgroup_id, last_sent).is_some()
   }
@@ -645,7 +645,7 @@ impl Subscription {
       return 0;
     };
     let needs_repair = {
-      let objects = group_objects.read().await;
+      let objects = group_objects.read().unwrap_or_else(|e| e.into_inner());
       cache_repair_needed(&objects, subgroup_id, last_sent)
     };
     if needs_repair.is_none() {
@@ -698,7 +698,7 @@ impl Subscription {
       return 0;
     };
     let head = {
-      let objects = group_objects.read().await;
+      let objects = group_objects.read().unwrap_or_else(|e| e.into_inner());
       cached_objects(&objects, stream_id.subgroup_id, before)
     };
     if head.is_empty() {
@@ -706,7 +706,10 @@ impl Subscription {
     }
 
     let header_info = {
-      let headers = self.active_subgroup_headers.read().await;
+      let headers = self
+        .active_subgroup_headers
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
       headers.get(stream_id).cloned()
     }
     .or_else(|| {

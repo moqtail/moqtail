@@ -42,7 +42,10 @@ impl Track {
     if value != 0 && largest_group.is_some_and(|group| value <= group) {
       return false;
     }
-    let mut sent = self.sent_new_group_request.lock().unwrap();
+    let mut sent = self
+      .sent_new_group_request
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
     if let Some(prev) = *sent
       && prev.largest_group == largest_group
       && prev.value >= value
@@ -84,7 +87,7 @@ mod tests {
   }
 
   async fn reach_group(track: &Track, group: u64) {
-    *track.largest_location.write().await = Location::new(group, 0);
+    *track.largest_location.lock().unwrap() = Location::new(group, 0);
     track.has_objects.store(true, Ordering::Relaxed);
   }
 

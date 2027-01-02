@@ -54,7 +54,10 @@ impl Track {
         .await;
     }
     {
-      let mut largest_location = self.largest_location.write().await;
+      let mut largest_location = self
+        .largest_location
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
       if object.location > *largest_location {
         *largest_location = object.location.clone();
       }
@@ -151,7 +154,7 @@ impl Track {
       self
         .active_subgroup_headers
         .write()
-        .await
+        .unwrap_or_else(|e| e.into_inner())
         .insert(stream_id.clone(), h.clone());
     }
 
@@ -248,7 +251,11 @@ impl Track {
   }
 
   pub async fn stream_closed(&self, stream_id: &StreamId) -> Result<()> {
-    self.active_subgroup_headers.write().await.remove(stream_id);
+    self
+      .active_subgroup_headers
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(stream_id);
 
     let event = TrackEvent::StreamClosed {
       stream_id: stream_id.clone(),

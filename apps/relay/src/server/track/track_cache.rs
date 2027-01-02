@@ -20,11 +20,11 @@ use moqtail::model::common::location::Location;
 use moqtail::model::data::fetch_object::FetchObjectPayload;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock as SyncRwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tracing::{error, info, trace};
 
 use crate::server::config::{AppConfig, CacheExpirationType};
@@ -52,7 +52,7 @@ impl std::fmt::Display for CacheKey {
   }
 }
 
-// Type alias for the cached value (group objects)
+// The cached value. A std lock for the reason given at `Track::largest_location`.
 type GroupObjects = Arc<RwLock<Vec<FetchObjectPayload>>>;
 
 /// A cached group and when it was created, which is when its first Object arrived.
@@ -77,7 +77,7 @@ impl Drop for FillClaim {
     self
       .fills
       .lock()
-      .unwrap()
+      .unwrap_or_else(|e| e.into_inner())
       .retain(|(_, _, busy)| !Arc::ptr_eq(busy, &self.busy));
   }
 }
@@ -180,7 +180,7 @@ pub struct TrackCache {
   // Moka cache for storing groups of objects with composite keys
   cache: Cache<CacheKey, Group>,
   /// Read on every cache check, written far less often.
-  absent: Arc<SyncRwLock<AbsentRanges>>,
+  absent: Arc<RwLock<AbsentRanges>>,
   fills: Fills,
   max_cache_duration: MaxCacheDuration,
   #[allow(dead_code)] // Used in eviction listener closure
@@ -203,7 +203,7 @@ impl TrackCache {
         let log_folder = log_folder_for_listener.clone();
 
         tokio::spawn(async move {
-          let object_count = value.read().await.len();
+          let object_count = value.read().unwrap_or_else(|e| e.into_inner()).len();
           Self::log_cache_eviction(log_folder, relay_track_id, group_id, object_count, cause).await;
         });
       });
@@ -310,7 +310,7 @@ impl TrackCache {
 
     // Subgroups of a group arrive on separate streams and interleave, but a FETCH
     // serializes Object IDs as ascending deltas, so the group is kept sorted.
-    let mut objects = group_objects.write().await;
+    let mut objects = group_objects.write().unwrap_or_else(|e| e.into_inner());
     match objects.binary_search_by_key(&object.object_id, |o| o.object_id) {
       Ok(_) => return,
       Err(pos) => objects.insert(pos, object),
@@ -326,7 +326,11 @@ impl TrackCache {
   /// Records that no Object exists from `from` to `to`, both inclusive.
   pub fn mark_absent(&self, from: Location, to: Location) {
     if from <= to {
-      self.absent.write().unwrap().insert(from, to);
+      self
+        .absent
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(from, to);
     }
   }
 
@@ -340,10 +344,9 @@ impl TrackCache {
     hi: u64,
   ) -> Option<Vec<FetchObjectPayload>> {
     let group_objects = self.get_group(group).await;
-    let guard = match &group_objects {
-      Some(objects) => Some(objects.read().await),
-      None => None,
-    };
+    let guard = group_objects
+      .as_ref()
+      .map(|objects| objects.read().unwrap_or_else(|e| e.into_inner()));
     // Checked in place and copied only once complete: a FETCH scanning for a gap
     // asks this of every group it passes, and most of those turn out incomplete.
     let wanted: &[FetchObjectPayload] = match &guard {
@@ -355,7 +358,7 @@ impl TrackCache {
       None => &[],
     };
 
-    let absent = self.absent.read().unwrap();
+    let absent = self.absent.read().unwrap_or_else(|e| e.into_inner());
     let mut held = wanted.iter().map(|o| o.object_id).peekable();
     let mut cursor = lo;
     while cursor <= hi {
@@ -381,7 +384,7 @@ impl TrackCache {
   /// them is already in flight, that one is returned instead: its lock comes free once
   /// it is done, and the cache is worth checking again before asking upstream.
   pub fn claim_fill(&self, first: u64, last: u64) -> Result<FillClaim, Arc<AsyncMutex<()>>> {
-    let mut fills = self.fills.lock().unwrap();
+    let mut fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, _, busy)) = fills.iter().find(|(lo, hi, _)| *lo <= last && first <= *hi) {
       return Err(busy.clone());
     }
@@ -413,7 +416,7 @@ impl TrackCache {
       total += group
         .1
         .read()
-        .await
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|o| o.payload.len() as u64)
         .sum::<u64>();
@@ -486,6 +489,27 @@ mod tests {
 
   const SUBGROUPS: u64 = 8;
 
+  /// The claim is given up in a Drop, where a second panic would abort the relay.
+  #[test]
+  fn a_panic_under_the_fill_lock_does_not_stop_fills() {
+    let config = AppConfig::default();
+    let cache = TrackCache::new(1, 10_000, &config);
+    let fills = cache.fills.clone();
+    let panicked = std::thread::spawn(move || {
+      let _fills = fills.lock().unwrap();
+      panic!("poisons the lock");
+    });
+    assert!(panicked.join().is_err());
+
+    let claim = cache.claim_fill(1, 2);
+    assert!(claim.is_ok());
+    drop(claim);
+    assert!(
+      cache.claim_fill(1, 2).is_ok(),
+      "the first claim was given up"
+    );
+  }
+
   #[tokio::test]
   async fn interleaved_subgroups_are_stored_in_object_order() {
     let config = AppConfig::default();
@@ -499,7 +523,7 @@ mod tests {
     }
 
     let group = cache.get_group(0).await.unwrap();
-    let ids: Vec<u64> = group.read().await.iter().map(|o| o.object_id).collect();
+    let ids: Vec<u64> = group.read().unwrap().iter().map(|o| o.object_id).collect();
     assert_eq!(ids, vec![0, 1, 2, 3, 4]);
   }
 
@@ -526,7 +550,7 @@ mod tests {
 
       let group = cache.get_group(group_id).await.unwrap();
       assert_eq!(
-        group.read().await.len(),
+        group.read().unwrap().len(),
         SUBGROUPS as usize,
         "group {group_id} lost an object"
       );

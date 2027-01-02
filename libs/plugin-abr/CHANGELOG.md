@@ -1,5 +1,16 @@
 # @moqtail/plugin-abr
 
+## 0.19.0
+
+### Minor Changes
+
+- [#528](https://github.com/moqtail/moqtail/pull/528) [`9275350`](https://github.com/moqtail/moqtail/commit/9275350854186c121a7be5768e5488e0e3ac6fa5) Thanks [@zafergurel](https://github.com/zafergurel)! - `@moqtail/plugin-abr/throughput` adds `throughputAbr()`, dash.js's default ABR for low-latency live. Each video group gives one sample, the bytes of its objects that arrived in bursts over the time those bursts took. Two moving averages with half-lives of 3 and 8 s give the estimate, the lower one times 0.9, and on every sample the controller goes to the highest rendition within it. dash.js's switch history rule caps a rendition it often dropped from. A large group that arrives in one read, too fast to time, moves up one rendition, which dash.js doesn't do.
+
+### Patch Changes
+
+- Updated dependencies []:
+  - moqtail@0.19.0
+
 ## 0.18.1
 
 ### Patch Changes

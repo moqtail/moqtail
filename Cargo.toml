@@ -24,4 +24,4 @@ tokio = { version = "1.53", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 validator = { version = "0.21.0", features = ["derive"] }
-wtransport = { version = "0.7.2", features = ["quinn"] }
+wtransport = { version = "0.8.0", features = ["quinn"] }

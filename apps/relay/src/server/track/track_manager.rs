@@ -140,6 +140,7 @@ impl TrackManager {
         "remove_track | removed track by name: {:?}",
         full_track_name
       );
+      notify_track_removed(&track_guard);
       let track = &track_guard;
       for (connection_id, track_alias) in track.publisher_aliases.read().await.iter() {
         // remove the alias mapping
@@ -208,7 +209,9 @@ impl TrackManager {
     // A cache-only track has no publisher aliases: they are cleared when it becomes
     // one, and a takeover changes its origin.
     for name in &unused {
-      tracks.remove(name);
+      if let Some(track) = tracks.remove(name) {
+        notify_track_removed(&track);
+      }
     }
     drop(tracks);
     let mut publishes = self.publishes.write().await;
@@ -364,6 +367,9 @@ impl TrackManager {
       let track = track_factory(relay_track_id);
       let track_arc = Arc::new(track);
       tracks.insert(full_track_name.clone(), track_arc.clone());
+      if let Some(plugin) = relay_hooks::plugin::plugin() {
+        plugin.track_created(relay_track_id, full_track_name);
+      }
       // Do NOT insert into track_aliases -- the publisher alias is
       // unknown until SubscribeOk arrives. Use add_track_alias() later.
       (track_arc, true)
@@ -861,6 +867,12 @@ impl TrackManager {
 /// to worry about argument ordering.
 pub(crate) fn namespace_prefixes_overlap(a: &Tuple, b: &Tuple) -> bool {
   a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn notify_track_removed(track: &Track) {
+  if let Some(plugin) = relay_hooks::plugin::plugin() {
+    plugin.track_removed(track.relay_track_id);
+  }
 }
 
 #[cfg(test)]

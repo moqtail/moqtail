@@ -29,6 +29,7 @@ use crate::server::{
 };
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
+pub(crate) mod authorization;
 pub(crate) mod fetch_handler;
 pub(crate) mod malformed_track;
 pub(crate) mod parameters;
@@ -66,6 +67,12 @@ impl MessageHandler {
     // or None on the control stream.
     opening_request_id: Option<u64>,
   ) -> Result<(), TerminationCode> {
+    // Asked here and not where a request stream opens: a stream may carry another
+    // request after its first.
+    if authorization::refuse(&client, stream_handler, &msg).await {
+      return Ok(());
+    }
+
     let handling_result = match &msg {
       ControlMessage::PublishNamespace(_) => {
         publish_namespace_handler::handle(
@@ -281,6 +288,10 @@ impl MessageHandler {
     context: Arc<SessionContext>,
     namespace_tx: UnboundedSender<ControlMessage>,
   ) -> Result<(), TerminationCode> {
+    if authorization::refuse(&client, stream_handler, &msg).await {
+      return Ok(());
+    }
+
     match msg {
       ControlMessage::SubscribeNamespace(sub_ns) => {
         subscribe_namespace_handler::handle_subscribe_namespace(

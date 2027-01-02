@@ -23,9 +23,13 @@
 //! - [`Reporter`]: the observability layer implements it, and the core calls it as
 //!   things happen, such as a connection closing or a request being refused.
 //!
+//! A fourth, [`plugin::Plugin`], is for custom logic compiled into the relay rather
+//! than for observing it.
+//!
 //! Everything that serves or exports this data lives in the observability crate,
 //! `relay-api`, which the core never imports.
 
+pub mod plugin;
 pub mod settings;
 pub mod stats;
 

@@ -24,6 +24,7 @@
 //! the overlap space to check and the registry entry to act on. The two kinds never
 //! conflict with each other.
 
+use crate::server::message_handlers::authorization;
 use crate::server::requests::DownstreamRequest;
 use crate::server::session::client::MOQTClient;
 use crate::server::session::session_context::SessionContext;
@@ -42,6 +43,7 @@ use moqtail::model::parameter::message_parameter::{
 };
 use moqtail::model::parameter::range_filter::RangeFilterError;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
+use relay_hooks::plugin::{Action, Request};
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -90,20 +92,22 @@ pub async fn cancel(client: Arc<MOQTClient>, request_id: u64, context: &Arc<Sess
   }
 }
 
-/// The prefix subscription a REQUEST_UPDATE targets: the prefix it currently holds
-/// and which kind it is.
+/// The prefix subscription a REQUEST_UPDATE targets: the prefix it currently holds,
+/// which kind it is, and its parameters.
 async fn target_subscription(
   client: &Arc<MOQTClient>,
   request_id: u64,
-) -> Option<(Tuple, SubscribeKind)> {
+) -> Option<(Tuple, SubscribeKind, Vec<MessageParameter>)> {
   match client.downstream_requests.get(request_id).await {
     Some(DownstreamRequest::SubscribeNamespace { message, .. }) => Some((
       message.track_namespace_prefix.clone(),
       SubscribeKind::Namespace,
+      message.parameters.clone(),
     )),
     Some(DownstreamRequest::SubscribeTracks { message, .. }) => Some((
       message.track_namespace_prefix.clone(),
       SubscribeKind::Tracks,
+      message.parameters.clone(),
     )),
     _ => None,
   }
@@ -119,13 +123,15 @@ fn requested_prefix(parameters: &[MessageParameter]) -> Option<Tuple> {
 
 /// The error to answer a prefix move with, or `None` to let it through. The
 /// subscription's own entry is excluded from the overlap check, since the prefix it
-/// is vacating always overlaps whatever replaces it.
+/// is vacating always overlaps whatever replaces it. `parameters` are the ones the
+/// update would leave the subscription with.
 async fn prefix_move_rejection(
   client: &Arc<MOQTClient>,
   context: &Arc<SessionContext>,
   current_prefix: &Tuple,
   new_prefix: &Tuple,
   kind: SubscribeKind,
+  parameters: &[MessageParameter],
 ) -> Option<RequestError> {
   if let Some(err) = oversized_namespace_error(new_prefix) {
     warn!(
@@ -133,6 +139,19 @@ async fn prefix_move_rejection(
       new_prefix.fields.len(),
       MAX_NAMESPACE_PREFIX_FIELDS
     );
+    return Some(err);
+  }
+
+  let request = Request {
+    action: match kind {
+      SubscribeKind::Namespace => Action::SubscribeNamespace,
+      SubscribeKind::Tracks => Action::SubscribeTracks,
+    },
+    namespace: new_prefix,
+    name: None,
+    parameters,
+  };
+  if let Some(err) = authorization::rejection(client, &request) {
     return Some(err);
   }
 
@@ -247,7 +266,9 @@ pub async fn handle(
         return Err(TerminationCode::ProtocolViolation);
       };
 
-      let Some((current_prefix, kind)) = target_subscription(&client, existing_req_id).await else {
+      let Some((current_prefix, kind, mut parameters)) =
+        target_subscription(&client, existing_req_id).await
+      else {
         warn!(
           "REQUEST_UPDATE for prefix subscription request {} cannot be applied; closing the stream",
           existing_req_id
@@ -258,9 +279,17 @@ pub async fn handle(
 
       // A rejected prefix move leaves the parameters that arrived with it unapplied.
       let new_prefix = requested_prefix(&update_msg.parameters);
+      apply_message_parameter_update(&mut parameters, update_msg.parameters.clone());
       if let Some(new_prefix) = &new_prefix
-        && let Some(err) =
-          prefix_move_rejection(&client, &context, &current_prefix, new_prefix, kind).await
+        && let Some(err) = prefix_move_rejection(
+          &client,
+          &context,
+          &current_prefix,
+          new_prefix,
+          kind,
+          &parameters,
+        )
+        .await
       {
         handler
           .send(&ControlMessage::RequestError(Box::new(err)))

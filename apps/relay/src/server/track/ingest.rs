@@ -41,6 +41,12 @@ impl Track {
     self.record_arrival(object).await;
   }
 
+  fn notify_plugin(&self, object: &Object) {
+    if let Some(plugin) = relay_hooks::plugin::plugin() {
+      plugin.object_received(self.relay_track_id, object);
+    }
+  }
+
   /// Logs an Object's arrival and moves the Largest Location on to it.
   pub(super) async fn record_arrival(&self, object: &Object) {
     if self.config.enable_object_logging {
@@ -140,6 +146,8 @@ impl Track {
       return Ok(());
     }
 
+    self.notify_plugin(object);
+
     if let Some(h) = header_info {
       debug!(
         "new group: relay_track_id={} location: {:?} stream_id={} time={}",
@@ -211,6 +219,8 @@ impl Track {
           );
           return Ok(());
         }
+
+        self.notify_plugin(&object);
 
         if end_of_group {
           trace!(

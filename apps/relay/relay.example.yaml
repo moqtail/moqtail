@@ -17,10 +17,15 @@ max_idle_timeout: 7s
 keep_alive_interval: 3s
 # UDP sockets sharing the port via SO_REUSEPORT (Linux only).
 io_sockets: 1
+# Read each of the io_sockets on a thread of its own.
+socket_threads: false
+# How the connections it accepts decide how fast to send: bbr or cubic.
+congestion_control: bbr
 # UDP send/receive buffer per socket in KiB; 0 = kernel default.
 socket_buffer_kib: 8192
-# QUIC max_concurrent_bidi_streams a peer may open.
-max_request_streams: 10000
+# QUIC max_concurrent_bidi_streams a peer may open. Every connection takes memory for this many.
+# Mesh peers may always open at least 10000.
+max_request_streams: 100
 
 # Cache
 # Groups cached per track.

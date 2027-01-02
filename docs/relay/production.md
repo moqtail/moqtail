@@ -137,9 +137,38 @@ io_sockets: 4
 
 The startup line shows the count: `running on 4 UDP socket(s)`. Values outside 1 to 256 are clamped. On other systems the relay warns and uses one socket.
 
+### A thread per socket
+
+The relay normally reads its sockets on the same worker threads that serve the connections. With thousands of subscribers, packets can then wait in the sockets before the relay gets to them, which delays every object. `socket_threads` reads each of the `io_sockets` on a thread of its own:
+
+```yaml
+io_sockets: 4
+socket_threads: true
+```
+
+There is one thread per socket, so `io_sockets` sets how many. The threads come on top of the worker threads: use this on a machine with cores to spare, and compare latency with and without it, since on a small machine it can raise latency.
+
+### Congestion control
+
+Congestion control decides how fast each connection sends. The relay uses BBR, and `congestion_control` switches the connections it accepts to CUBIC:
+
+```yaml
+congestion_control: cubic
+```
+
+BBR paces by the bandwidth it measures. CUBIC speeds up until packets are lost, then backs off. CUBIC can carry more on a fast network without loss, such as inside a data center. On paths that lose packets, as many internet paths do, it can slow down more than it needs to. Test with your own subscribers before you switch. Links that this relay dials to mesh peers keep using BBR.
+
 ### Request streams
 
-Every MOQT request, such as a SUBSCRIBE or a FETCH, takes a QUIC stream. `max_request_streams`, 10000 by default, is how many a single connection may have open at once. Raise it when one connection carries many requests, as a link between mesh peers does. To cap load relay-wide instead, see the limits in [Configure the relay](/relay/configure).
+Every MOQT request, such as a SUBSCRIBE or a FETCH, takes a QUIC stream. `max_request_streams`, 100 by default, is how many a single connection may have open at once. A client at the limit is not disconnected: its next request waits until an open one ends.
+
+A link between mesh peers holds a request open for each track that crosses it, so a peer may always open at least 10000. Raise the limit when a client needs more than 100, such as a publisher with many tracks:
+
+```yaml
+max_request_streams: 1000
+```
+
+Every connection takes memory for the whole limit, whether it uses it or not: about 700 KB at 10000, against less than 10 KB at 100. To cap load relay-wide instead, see the limits in [Configure the relay](/relay/configure).
 
 ## More information
 

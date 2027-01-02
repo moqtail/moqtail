@@ -28,7 +28,7 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 use validator::Validate;
 use wtransport::Identity;
-use wtransport::quinn::congestion::BbrConfig;
+use wtransport::quinn::congestion::{BbrConfig, CubicConfig};
 use wtransport::quinn::{self, TransportConfig};
 use wtransport::tls::WEBTRANSPORT_ALPN;
 use wtransport::tls::rustls;
@@ -56,6 +56,16 @@ pub enum TrackAliasMode {
   PerSubscription,
 }
 
+/// The algorithm that decides how fast each connection sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CongestionControl {
+  /// Paces by the bandwidth and round trip it measures.
+  Bbr,
+  /// Sends more until packets are lost, then backs off.
+  Cubic,
+}
+
 /// Upper bound on `io_sockets`. Past the core count extra sockets only add
 /// accept loops with nothing to do.
 const MAX_IO_SOCKETS: usize = 256;
@@ -63,6 +73,8 @@ const MAX_IO_SOCKETS: usize = 256;
 /// Upper bound on `dedup_retained_groups`. Retention costs groups × objects-per-group,
 /// and nothing bounds the second factor, so the first is bounded here.
 const MAX_DEDUP_RETAINED_GROUPS: usize = 1000;
+/// Request streams a mesh peer may always open, however low `max_request_streams` is.
+const PEER_REQUEST_STREAMS: u32 = 10_000;
 
 /// Everything else is set in the YAML file given to `--config`; see
 /// `apps/relay/relay.example.yaml`. Flags given here override the file.
@@ -142,14 +154,23 @@ pub struct AppConfig {
   /// stays at 1 there.
   #[default(1)]
   pub io_sockets: usize,
+  /// Read each of the `io_sockets` on a thread of its own, instead of on the worker
+  /// threads that also serve the connections. With thousands of subscribers on a machine with
+  /// cores to spare, packets then wait less in the sockets' receive buffers.
+  pub socket_threads: bool,
+  /// Congestion control of the connections it accepts: `bbr` or `cubic`. Cubic carried more
+  /// subscribers on a fast network without loss.
+  #[default(CongestionControl::Bbr)]
+  pub congestion_control: CongestionControl,
   /// UDP send and receive buffer per socket, in KiB (0: kernel default). A large
   /// buffer absorbs fan-out bursts; the kernel caps it at net.core.wmem_max /
   /// rmem_max. Use 0 if the interface queue is a short FIFO.
   #[default(8192)]
   pub socket_buffer_kib: usize,
   /// Maximum number of concurrent request streams a peer may open (applied as the
-  /// QUIC max_concurrent_bidi_streams limit).
-  #[default(10_000)]
+  /// QUIC max_concurrent_bidi_streams limit). quinn reserves memory for this many when
+  /// a peer connects, whether it opens them or not.
+  #[default(100)]
   pub max_request_streams: u64,
   /// Application-level load-shedding limit: once this many request streams are
   /// being served across the relay, new ones are reset with EXCESSIVE_LOAD.
@@ -330,9 +351,11 @@ impl AppConfig {
 
   /// The QUIC transport settings every connection uses.
   pub fn transport_config(&self) -> Result<TransportConfig> {
-    // set up BBR congestion control
     let mut transport_config = TransportConfig::default();
-    transport_config.congestion_controller_factory(Arc::new(BbrConfig::default()));
+    transport_config.congestion_controller_factory(match self.congestion_control {
+      CongestionControl::Bbr => Arc::new(BbrConfig::default()),
+      CongestionControl::Cubic => Arc::new(CubicConfig::default()),
+    });
     transport_config.keep_alive_interval(Some(self.keep_alive_interval));
     transport_config.max_idle_timeout(Some(self.max_idle_timeout.try_into()?));
     // Request flow control: bound the number of concurrent request streams a peer
@@ -387,12 +410,12 @@ impl AppConfig {
       // SO_REUSEPORT only where more than one socket is wanted, so a single-socket
       // relay still fails loudly on a port another process already holds.
       let socket = bind_udp_socket(self.bind, count > 1, self.socket_buffer_kib * 1024)?;
-      endpoints.push(quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        Some(server_config.clone()),
-        socket,
-        runtime.clone(),
-      )?);
+      let server_config = server_config.clone();
+      endpoints.push(if self.socket_threads {
+        listen_on_own_thread(socket, server_config, runtime.clone()).await?
+      } else {
+        listen(socket, server_config, runtime.clone())?
+      });
     }
 
     Ok((endpoints, server_config))
@@ -420,6 +443,14 @@ impl AppConfig {
     quinn::VarInt::from_u64(self.max_request_streams).unwrap_or(quinn::VarInt::MAX)
   }
 
+  /// The request-stream limit for a mesh peer, which holds one request open per track
+  /// that crosses the link.
+  pub fn peer_request_stream_limit(&self) -> quinn::VarInt {
+    self
+      .max_request_stream_limit()
+      .max(quinn::VarInt::from_u32(PEER_REQUEST_STREAMS))
+  }
+
   /// Check if cache uses time-to-live expiration
   #[allow(dead_code)]
   pub fn is_cache_ttl(&self) -> bool {
@@ -431,6 +462,47 @@ impl AppConfig {
   pub fn is_cache_tti(&self) -> bool {
     matches!(self.cache_expiration_type, CacheExpirationType::Tti)
   }
+}
+
+fn listen(
+  socket: UdpSocket,
+  server_config: quinn::ServerConfig,
+  runtime: Arc<dyn quinn::Runtime>,
+) -> std::io::Result<quinn::Endpoint> {
+  quinn::Endpoint::new(
+    quinn::EndpointConfig::default(),
+    Some(server_config),
+    socket,
+    runtime,
+  )
+}
+
+/// Like `listen`, with the socket read on a new thread. quinn reads a socket on the
+/// tokio runtime its endpoint is created in, and drives each connection on the runtime
+/// that accepts it, so only the reading moves.
+async fn listen_on_own_thread(
+  socket: UdpSocket,
+  server_config: quinn::ServerConfig,
+  runtime: Arc<dyn quinn::Runtime>,
+) -> Result<quinn::Endpoint> {
+  let (created, endpoint) = tokio::sync::oneshot::channel();
+  let reader = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()?;
+  std::thread::Builder::new()
+    .name("quic-recv".to_string())
+    .spawn(move || {
+      reader.block_on(async move {
+        let endpoint = listen(socket, server_config, runtime);
+        let listening = endpoint.is_ok();
+        let _ = created.send(endpoint);
+        // The endpoint is read for as long as this runtime runs: until the relay exits.
+        if listening {
+          std::future::pending::<()>().await;
+        }
+      })
+    })?;
+  Ok(endpoint.await??)
 }
 
 /// TLS 1.3 with `h3` ALPN, like wtransport's default, but on aws-lc-rs: ring has no
@@ -566,6 +638,16 @@ mod tests {
   }
 
   #[test]
+  fn congestion_control_defaults_to_bbr() {
+    let default = AppConfig::default().congestion_control;
+    assert_eq!(default, CongestionControl::Bbr);
+
+    let config = from_yaml("congestion_control: cubic").unwrap();
+    assert_eq!(config.congestion_control, CongestionControl::Cubic);
+    assert!(from_yaml("congestion_control: reno").is_err());
+  }
+
+  #[test]
   fn peers_need_a_hop_id() {
     let peers = vec!["moqt://relay-b:4433".to_string()];
     let config = AppConfig {
@@ -584,7 +666,7 @@ mod tests {
   #[test]
   fn test_default_max_request_streams() {
     // The default is the concurrent request-stream limit.
-    assert_eq!(AppConfig::default().max_request_streams, 10_000);
+    assert_eq!(AppConfig::default().max_request_streams, 100);
   }
 
   #[test]
@@ -598,6 +680,13 @@ mod tests {
     // A value above the QUIC VarInt maximum is clamped rather than rejected.
     let clamped = test_config(u64::MAX);
     assert_eq!(clamped.max_request_stream_limit(), quinn::VarInt::MAX);
+  }
+
+  #[test]
+  fn a_mesh_peer_may_open_more_requests_than_a_client() {
+    let limit = |configured| test_config(configured).peer_request_stream_limit();
+    assert_eq!(limit(100), quinn::VarInt::from_u32(PEER_REQUEST_STREAMS));
+    assert_eq!(limit(50_000), quinn::VarInt::from_u32(50_000));
   }
 
   fn ssts_algorithms_for(yaml: &str) -> Vec<u64> {
@@ -731,6 +820,50 @@ mod tests {
   #[test]
   fn the_example_config_loads() {
     from_yaml(include_str!("../../relay.example.yaml")).unwrap();
+  }
+
+  #[tokio::test]
+  async fn a_socket_read_on_its_own_thread_takes_connections() {
+    let identity = Identity::self_signed(["localhost"]).unwrap();
+    let tls = server_tls_config(&identity).unwrap();
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let endpoint = listen_on_own_thread(
+      bind_udp_socket("127.0.0.1:0".parse().unwrap(), false, 0).unwrap(),
+      quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+      quinn::default_runtime().unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    let certificate = identity.certificate_chain().as_slice()[0].der().to_vec();
+    roots.add(CertificateDer::from(certificate)).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+      rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connecting = client
+      .connect_with(
+        quinn::ClientConfig::new(Arc::new(crypto)),
+        endpoint.local_addr().unwrap(),
+        "localhost",
+      )
+      .unwrap();
+
+    let accept = async { endpoint.accept().await.unwrap().await };
+    let (accepted, connected) = tokio::time::timeout(Duration::from_secs(5), async {
+      tokio::join!(accept, connecting)
+    })
+    .await
+    .unwrap();
+    accepted.unwrap();
+    connected.unwrap();
   }
 
   #[test]

@@ -1022,6 +1022,11 @@ impl Session {
     if client.ssts_enabled() {
       client.clone().start_abr_controller();
     }
+    if client.peer_hop_id.is_some()
+      && let TransportConnection::Quic(connection) = &context.connection
+    {
+      connection.set_max_concurrent_bi_streams(context.server_config.peer_request_stream_limit());
+    }
     context.client_manager.add(client.clone()).await;
 
     // A dialed session already sent its SETUP before the peer's arrived.

@@ -1,5 +1,12 @@
 # moqtail-ts
 
+## 0.19.0
+
+### Patch Changes
+
+- Updated dependencies [[`9275350`](https://github.com/moqtail/moqtail/commit/9275350854186c121a7be5768e5488e0e3ac6fa5)]:
+  - @moqtail/plugin-abr@0.19.0
+
 ## 0.18.0
 
 ### Minor Changes
